@@ -1,0 +1,9 @@
+{
+  "display_name": "快捷拼盘",
+  "name": "quick-platter",
+  "version": "1.0.0",
+  "author": "nox + gpt",
+  "description": "扩展版拼盘：预设标签管理、区间显示、隐藏楼层查询、长按径向菜单。",
+  "js": "index.js",
+  "loading_order": 50
+}
