@@ -1436,6 +1436,7 @@
         createGroup(parentWin().TavernHelper.getLoadedPresetName());
       });
 
+
       // --- 管理模式：移入/移出分组 ---
       $body.on("click.ptEvent", `#${QUICK_MENU_ID} .pt-quick-group-assign-btn`, function (e) {
         e.preventDefault(); e.stopPropagation();
@@ -2087,6 +2088,7 @@
               <button class="msg-range-btn-confirm" type="button" style="flex:1; padding:10px; border-radius:8px; border:none; background:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)); color:var(--SmartThemeBodyColor);">确定</button>
             </div>
             <div class="msg-range-buttons" style="display:flex; gap:10px; margin-top:10px;">
+              <button class="msg-range-btn-bookmarks" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 14%, transparent); color:var(--SmartThemeBodyColor);"><i class="fa-solid fa-bookmark"></i> 收藏书签</button>
               <button class="msg-range-btn-hidden" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 14%, transparent); color:var(--SmartThemeBodyColor);">查看隐藏楼层</button>
             </div>
             <div class="msg-range-info" style="margin-top:12px; font-size:0.85em; opacity:0.8; text-align:center;">
@@ -2106,7 +2108,7 @@
         .css("justify-content", "center");
 
       const $input = $overlay.find(".msg-range-input");
-      setTimeout(() => $input.focus(), 100);
+      // 不自动聚焦，避免打开区间面板就弹键盘
 
       $overlay.off("click.range").on("click.range", function (e) {
         if (e.target === this) $overlay.hide();
@@ -2135,6 +2137,14 @@
         });
 
       $overlay
+        .find(".msg-range-btn-bookmarks")
+        .off("click")
+        .on("click", function () {
+          $overlay.hide();
+          Bookmarks.openList();
+        });
+
+      $overlay
         .find(".msg-range-btn-hidden")
         .off("click")
         .on("click", async function () {
@@ -2148,6 +2158,1040 @@
     }
 
     return { openRangeDialog, resetToDefault };
+  })();
+
+
+  // =========================================================
+  // Module 4: Bookmarks (收藏书签)
+  // =========================================================
+  const Bookmarks = (() => {
+    const OVERLAY_ID = "qp-bookmark-overlay";
+    const PANEL_ID = "qp-bookmark-panel";
+    const PAGE_SIZE = 30;
+    let repositionPanel = null; // openList 注入：列表高度变化后重新贴底定位
+    let page = 1;
+    let keyword = "";
+
+    function chatKey() {
+      const ctx = getContext();
+      return String(ctx?.chatId || ctx?.chat_metadata?.chat_id || ctx?.characterId || "default");
+    }
+
+    // v1.4.1: 书签只存 chatMetadata（随聊天文件，换浏览器/设备打开同一
+    // 聊天可同步查看），不再存浏览器 localStorage。旧版 localStorage 副本
+    // 首次加载时迁移合并进 chatMetadata 后删除该键，之后只读写
+    // chatMetadata 并顺手清理残留键。取消收藏写墓碑（_deleted）防旧
+    // 副本/旧聊天文件把已取消书签“复活”。
+    let openListEl = null; // 面板开着时 toggle 立即刷新列表
+    function localKey() { return `quickPlatter_bookmarks_${chatKey()}`; }
+    function readMetaRaw() {
+      try {
+        const v = getContext()?.chatMetadata?.quickPlatterBookmarks;
+        return Array.isArray(v) ? v : null;
+      } catch (e) { return null; }
+    }
+    function mergeRaw(a, b) {
+      const map = new Map();
+      for (const entry of [...(a || []), ...(b || [])]) {
+        if (!entry || entry.mesid == null) continue;
+        const key = String(entry.mesid);
+        const prev = map.get(key);
+        if (!prev || (entry.time || 0) > (prev.time || 0) ||
+            ((entry.time || 0) === (prev.time || 0) && entry.html && !prev.html)) {
+          map.set(key, entry);
+        }
+      }
+      const all = [...map.values()];
+      const alive = all.filter((x) => !x._deleted);
+      const tombs = all.filter((x) => x._deleted)
+        .sort((x, y) => (y.time || 0) - (x.time || 0)).slice(0, 100);
+      return [...alive, ...tombs];
+    }
+    function writeMeta(raw) {
+      const ctx = getContext();
+      try {
+        if (ctx?.chatMetadata && typeof ctx.saveMetadata === "function") {
+          ctx.chatMetadata.quickPlatterBookmarks = raw;
+          ctx.saveMetadata();
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    }
+    function purgeLocal() {
+      try { parentWin().localStorage.removeItem(localKey()); } catch (e) {}
+    }
+    function loadRaw() {
+      let meta = readMetaRaw();
+      // 一次性迁移：浏览器旧副本合并进 chatMetadata 后删除
+      let local = null;
+      try {
+        const raw = parentWin().localStorage.getItem(localKey());
+        if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) local = arr; }
+      } catch (e) {}
+      if (local) {
+        meta = mergeRaw(meta, local);
+        writeMeta(meta);
+        purgeLocal();
+      }
+      return mergeRaw(meta, null);
+    }
+    function load() {
+      return loadRaw().filter((x) => !x._deleted);
+    }
+    function save(list) {
+      const alive = (list || []).filter((x) => x && !x._deleted);
+      const aliveIds = new Set(alive.map((x) => String(x.mesid)));
+      const tombs = loadRaw().filter((x) => x._deleted && !aliveIds.has(String(x.mesid)));
+      const ok = writeMeta(mergeRaw(alive, tombs));
+      purgeLocal();
+      return ok;
+    }
+    function removeBookmark(mesid) {
+      const rest = load().filter((x) => String(x.mesid) !== String(mesid));
+      const tomb = { mesid: String(mesid), _deleted: true, time: Date.now() };
+      writeMeta(mergeRaw(rest, [...loadRaw().filter((x) => x._deleted), tomb]));
+      purgeLocal();
+    }
+    // v1.4.1: 收藏/取消后立即同步显示——面板开着就当场刷新列表，
+    // 轮盘书签图标由调用方按 toggle 返回值当场更新，不等重开。
+    function refreshOpenList() {
+      if (openListEl && openListEl.isConnected) {
+        try { renderList(openListEl); } catch (e) {}
+      }
+    }
+
+    function stripText(t) {
+      return String(t || "").replace(/<[^>]+>/g, "").replace(/\s+\n/g, "\n").trim();
+    }
+
+    function isBookmarked(mesid) {
+      return load().some((b) => String(b.mesid) === String(mesid));
+    }
+
+    function toggle(cardEl) {
+      if (!cardEl) return;
+      const mesid = cardEl.getAttribute("mesid");
+      if (mesid === null) { toastr.error("找不到楼层号"); return; }
+      const list = load();
+      const idx = list.findIndex((b) => String(b.mesid) === String(mesid));
+      if (idx >= 0) {
+        removeBookmark(mesid);
+        refreshOpenList();
+        toastr.info(`已取消收藏 #${mesid} 楼`);
+        return false;
+      }
+      const ctx = getContext();
+      const msg = ctx?.chat?.[Number(mesid)];
+      const name = msg?.name || cardEl.querySelector(".name_text")?.textContent?.trim() || "未知";
+      const text = stripText(msg?.mes || cardEl.querySelector(".mes_text")?.textContent || "").slice(0, 4000);
+      // v1.3.6: 收藏时保存渲染后的消息 HTML（内联计算样式），存图所见即所得；
+      // 之后即使那一楼不在当前显示范围，也能按界面原样生成图片。
+      // v1.4.0: 重新收藏强制重新抓取渲染 HTML 覆盖旧数据，
+      // 并清掉同楼层任何残留条目，不复用旧 html/text
+      const html = captureMesHtml(cardEl);
+      const fresh = list.filter((b) => String(b.mesid) !== String(mesid));
+      fresh.unshift({ mesid: String(mesid), name, text, html, width: cardEl.offsetWidth || 0, note: "", time: Date.now() });
+      list.length = 0; list.push(...fresh);
+      save(list);
+      refreshOpenList();
+      toastr.success(`已收藏 #${mesid} 楼，停留在书签按钮或从区间面板打开列表`);
+      return true;
+    }
+
+    function jumpTo(bm) {
+      const w = parentWin();
+      const el = w.document.querySelector(`#chat .mes[mesid="${bm.mesid}"]`);
+      if (!el) { toastr.warning(`#${bm.mesid} 楼不在当前显示范围，先加载到那一楼再跳`); return; }
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      const prev = el.style.outline;
+      el.style.outline = "2px solid var(--SmartThemeQuoteColor, #e0a458)";
+      el.style.outlineOffset = "-2px";
+      setTimeout(() => { el.style.outline = prev; }, 1800);
+      closeList();
+    }
+
+    function themeColor(varName, fallback) {
+      try {
+        const v = parentWin().getComputedStyle(parentWin().document.documentElement).getPropertyValue(varName).trim();
+        return v || fallback;
+      } catch (e) { return fallback; }
+    }
+
+    // v1.3.6 存图所见即所得：克隆该楼 .mes DOM、内联计算样式后用
+    // SVG foreignObject 渲染到 canvas，界面显示什么图片就是什么；
+    // 只生成一张长图，超 canvas 上限时等比缩小保单张。
+    const INLINE_PROPS = [
+      "color", "background-color", "font-family", "font-size", "font-weight",
+      "font-style", "line-height", "letter-spacing", "text-align",
+      "text-decoration-line", "text-decoration-color", "white-space",
+      "word-break", "overflow-wrap", "display", "visibility", "opacity",
+      "padding-top", "padding-right", "padding-bottom", "padding-left",
+      "margin-top", "margin-right", "margin-bottom", "margin-left",
+      "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+      "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+      "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+      "border-radius", "width", "min-width", "max-width", "min-height", "max-height",
+      "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis",
+      "justify-content", "align-items", "align-self", "order", "gap",
+      "position", "top", "right", "bottom", "left", "float", "clear",
+      "overflow-x", "overflow-y", "vertical-align", "object-fit", "object-position",
+      "aspect-ratio", "list-style-type", "box-sizing", "text-shadow", "filter",
+    ];
+
+    const INLINE_DEFAULTS = {
+      "opacity": "1", "visibility": "visible", "position": "static",
+      "float": "none", "clear": "none", "overflow-x": "visible",
+      "overflow-y": "visible", "font-style": "normal", "font-weight": "400",
+      "letter-spacing": "normal", "text-decoration-line": "none",
+      "white-space": "normal", "word-break": "normal", "overflow-wrap": "normal",
+      "flex-direction": "row", "flex-wrap": "nowrap", "flex-grow": "0",
+      "flex-shrink": "1", "order": "0", "top": "auto", "right": "auto",
+      "bottom": "auto", "left": "auto", "vertical-align": "baseline",
+      "object-position": "50% 50%", "aspect-ratio": "auto",
+      "text-shadow": "none", "filter": "none", "min-width": "auto",
+      "max-width": "none", "min-height": "auto", "max-height": "none",
+      "background-color": "rgba(0, 0, 0, 0)",
+    };
+    function inlineComputedStyles(orig, clone) {
+      const w = parentWin();
+      const origEls = [orig, ...orig.querySelectorAll("*")];
+      const cloneEls = [clone, ...clone.querySelectorAll("*")];
+      if (origEls.length !== cloneEls.length) return;
+      for (let i = 0; i < origEls.length; i++) {
+        try {
+          const cs = w.getComputedStyle(origEls[i]);
+          let css = "";
+          for (const prop of INLINE_PROPS) {
+            const v = cs.getPropertyValue(prop);
+            if (!v) continue;
+            // v1.4.1 存储精简：跳过默认值，书签 HTML 快照体积大幅减小
+            if (INLINE_DEFAULTS[prop] === v) continue;
+            if (/^(margin|padding)-/.test(prop) && v === "0px") continue;
+            if (/^border-(top|right|bottom|left)-width$/.test(prop) && v === "0px") continue;
+            css += `${prop}:${v};`;
+          }
+          if (css) cloneEls[i].setAttribute("style", css);
+        } catch (e) {}
+      }
+    }
+
+    // v1.3.7: 克隆后按原 DOM 逐元素修正，防存图歪/头像过大/诡异空白：
+    // - 原界面 display:none / visibility:hidden 的元素（思维链、隐藏按钮、占位）整棵删掉，
+    //   否则内联样式不全时会在图里撑出空白段；
+    // - img 强制原显示尺寸 px + object-fit，防 natural size 撑爆（头像占满顶部）；
+    // - 头像容器固定 px 宽高不收缩；所有元素去掉 transform，防整体偏移/拉伸；
+    // - 无文字无图片却占高 >24px 的空占位删掉。
+    function pruneAndFixClone(orig, clone) {
+      const w = parentWin();
+      const origEls = [orig, ...orig.querySelectorAll("*")];
+      const cloneEls = [clone, ...clone.querySelectorAll("*")];
+      if (origEls.length !== cloneEls.length) return clone;
+      const toRemove = [];
+      for (let i = 1; i < origEls.length; i++) {
+        const o = origEls[i], c = cloneEls[i];
+        let cs = null;
+        try { cs = w.getComputedStyle(o); } catch (e) {}
+        if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) {
+          toRemove.push(c); continue;
+        }
+        const r = o.getBoundingClientRect ? o.getBoundingClientRect() : { width: 0, height: 0 };
+        const cls = String(o.className || "");
+        if (o.tagName === "IMG" && r.width > 0 && r.height > 0) {
+          c.style.width = Math.round(r.width) + "px";
+          c.style.height = Math.round(r.height) + "px";
+          c.style.maxWidth = "none";
+          c.style.objectFit = (cs && cs.objectFit && cs.objectFit !== "fill") ? cs.objectFit : "cover";
+          c.style.flex = "none";
+        } else if (/avatar/i.test(cls) && r.width > 0) {
+          c.style.width = Math.round(r.width) + "px";
+          if (r.height > 0) c.style.height = Math.round(r.height) + "px";
+          c.style.flex = "none";
+          c.style.overflow = "hidden";
+        } else if (r.height > 24 && !String(o.textContent || "").trim() &&
+                   !o.querySelector("img,canvas,svg,video")) {
+          toRemove.push(c); continue;
+        }
+        c.style.transform = "none";
+        c.style.translate = "none";
+        c.style.rotate = "none";
+        c.style.scale = "none";
+      }
+      toRemove.forEach((el) => { try { el.remove(); } catch (e) {} });
+      clone.style.transform = "none";
+      return clone;
+    }
+
+    // 老版本保存的渲染 HTML 没有尺寸修正：存图/列表展示前兜底修一遍
+    function fixStoredHtmlNode(node) {
+      if (!node) return node;
+      node.querySelectorAll(
+        ".mes_reasoning_details,.mes_reasoning,.reasoning,.mes_buttons,.mes_edit_buttons," +
+        ".swipe_left,.swipe_right,.mes_swipe_counter,[hidden]"
+      ).forEach((el) => el.remove());
+      node.querySelectorAll("*").forEach((el) => {
+        const st = el.getAttribute("style") || "";
+        if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(st)) { el.remove(); return; }
+        el.style.transform = "none";
+        el.style.translate = "none";
+        el.style.rotate = "none";
+        el.style.scale = "none";
+      });
+      // 头像图没有 px 尺寸时按小图封顶，防 natural size 撑爆
+      node.querySelectorAll(".mesAvatarWrapper img, .avatar img, img.avatar").forEach((img) => {
+        const wpx = parseFloat(img.style.width) || 0;
+        if (!wpx || wpx > 96) {
+          img.style.width = "48px"; img.style.height = "48px";
+        }
+        img.style.maxWidth = "none";
+        img.style.objectFit = img.style.objectFit || "cover";
+        img.style.flex = "none";
+      });
+      node.querySelectorAll(".mesAvatarWrapper, .avatar").forEach((el) => {
+        const wpx = parseFloat(el.style.width) || 0;
+        if (!wpx || wpx > 96) el.style.width = "48px";
+        el.style.flex = "none";
+        el.style.overflow = "hidden";
+      });
+      node.style.transform = "none";
+      return node;
+    }
+
+    // 渲染前等图片真正 load/decode 完成再量高，防量高时图片未撑开、成图溢出变形
+    async function waitImages(root) {
+      const w = parentWin();
+      const imgs = [...root.querySelectorAll("img")];
+      await Promise.all(imgs.map((img) => new Promise((res) => {
+        const src = img.getAttribute("src") || "";
+        if (!src) { res(); return; }
+        const probe = new w.Image();
+        let done = false;
+        const finish = () => { if (!done) { done = true; res(); } };
+        probe.onload = finish;
+        probe.onerror = finish;
+        setTimeout(finish, 3000);
+        probe.src = src;
+        if (probe.complete && probe.naturalWidth) finish();
+      })));
+    }
+
+    function sanitizeClone(clone) {
+      clone.querySelectorAll(
+        "script,style,iframe,button,input,textarea,select,video,audio," +
+        ".mes_buttons,.mes_edit_buttons,.swipe_left,.swipe_right,.mes_swipe_counter," +
+        ".mes_reasoning_details,.mes_reasoning,.reasoning,[hidden]"
+      ).forEach((el) => el.remove());
+      clone.querySelectorAll("*").forEach((el) => {
+        for (const attr of [...el.attributes]) {
+          if (/^on/i.test(attr.name)) el.removeAttribute(attr.name);
+          if ((attr.name === "href" || attr.name === "src") && /^\s*javascript:/i.test(attr.value)) {
+            el.removeAttribute(attr.name);
+          }
+        }
+        el.removeAttribute("id");
+      });
+      clone.removeAttribute("id");
+      return clone;
+    }
+
+    // 收藏时抓取渲染 HTML：克隆 .mes、内联样式、去操作按钮，超长不存防撑爆元数据
+    function captureMesHtml(cardEl) {
+      try {
+        const clone = cardEl.cloneNode(true);
+        inlineComputedStyles(cardEl, clone);
+        pruneAndFixClone(cardEl, clone);
+        sanitizeClone(clone);
+        const cw = cardEl.offsetWidth || 375;
+        clone.style.margin = "0";
+        clone.style.width = cw + "px";
+        clone.style.maxWidth = cw + "px";
+        clone.style.boxSizing = "border-box";
+        clone.style.overflow = "hidden";
+        const html = clone.outerHTML;
+        return html.length <= 100000 ? html : "";
+      } catch (e) { return ""; }
+    }
+
+    function downloadBlob(w, blob, fname) {
+      const a = w.document.createElement("a");
+      a.href = w.URL.createObjectURL(blob);
+      a.download = fname;
+      w.document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => { try { w.URL.revokeObjectURL(a.href); } catch (e) {} }, 4000);
+    }
+
+    // 把克隆里的图片转 dataURL 内嵌；跨域/失败的图片降级移除并计数
+    async function embedImages(root) {
+      const w = parentWin();
+      let dropped = 0;
+      for (const img of root.querySelectorAll("img")) {
+        const src = img.getAttribute("src") || "";
+        if (!src || src.startsWith("data:")) continue;
+        try {
+          const abs = new w.URL(src, w.location.href).href;
+          const ctrl = typeof w.AbortController === "function" ? new w.AbortController() : null;
+          const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+          const resp = await w.fetch(abs, ctrl ? { signal: ctrl.signal } : undefined);
+          if (timer) clearTimeout(timer);
+          if (!resp.ok) throw new Error("http " + resp.status);
+          const blob = await resp.blob();
+          const dataUrl = await new Promise((res, rej) => {
+            const fr = new w.FileReader();
+            fr.onload = () => res(fr.result);
+            fr.onerror = rej;
+            fr.readAsDataURL(blob);
+          });
+          img.setAttribute("src", dataUrl);
+        } catch (e) {
+          dropped++;
+          const ph = root.ownerDocument.createElement("span");
+          ph.textContent = img.getAttribute("alt") ? `[图片：${img.getAttribute("alt")}]` : "[图片]";
+          ph.setAttribute("style", "opacity:.6;font-size:.85em;");
+          img.replaceWith(ph);
+        }
+      }
+      return dropped;
+    }
+
+    // foreignObject 渲染单张长图；超 canvas 上限等比缩小，始终一张
+    async function renderNodeToPng(node, width) {
+      const w = parentWin();
+      const doc = w.document;
+      await waitImages(node);
+      return new Promise((resolve, reject) => {
+        const holder = doc.createElement("div");
+        holder.style.cssText = `position:fixed;left:-99999px;top:0;width:${width}px;overflow:hidden;visibility:hidden;pointer-events:none;`;
+        node.style.width = width + "px";
+        node.style.maxWidth = width + "px";
+        node.style.boxSizing = "border-box";
+        node.style.overflow = "hidden";
+        node.style.margin = "0";
+        holder.appendChild(node);
+        doc.body.appendChild(holder);
+        const rectH = node.getBoundingClientRect ? node.getBoundingClientRect().height : 0;
+        let height = Math.ceil(Math.max(node.scrollHeight || 0, node.offsetHeight || 0, rectH || 0));
+        if (!height) { holder.remove(); reject(new Error("无法测量消息高度")); return; }
+        const chatBg = (() => {
+          try {
+            const c = w.getComputedStyle(doc.querySelector("#chat") || doc.body).backgroundColor;
+            if (c && c !== "transparent" && c !== "rgba(0, 0, 0, 0)") return c;
+          } catch (e) {}
+          return themeColor("--SmartThemeBlurTintColor", "#26222b");
+        })();
+        const wrapper = doc.createElement("div");
+        wrapper.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+        wrapper.style.cssText = `width:${width}px;height:${height}px;overflow:hidden;background:${chatBg};margin:0;padding:0;box-sizing:border-box;`;
+        wrapper.appendChild(node);
+        holder.remove();
+        const xhtml = new w.XMLSerializer().serializeToString(wrapper);
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+          `<foreignObject x="0" y="0" width="${width}" height="${height}">${xhtml}</foreignObject></svg>`;
+        const img = new w.Image();
+        img.onload = () => {
+          try {
+            const MAX_DIM = 16000, MAX_AREA = 64000000;
+            let scale = Math.min(2, MAX_DIM / width, MAX_DIM / height,
+              Math.sqrt(MAX_AREA / (width * height)));
+            if (!(scale > 0)) scale = 1;
+            const canvas = doc.createElement("canvas");
+            canvas.width = Math.max(1, Math.round(width * scale));
+            canvas.height = Math.max(1, Math.round(height * scale));
+            const c = canvas.getContext("2d");
+            c.fillStyle = chatBg; c.fillRect(0, 0, canvas.width, canvas.height);
+            // 同比例绘制：canvas 宽高 = 原宽高 × 同一 scale，不拉伸
+            c.drawImage(img, 0, 0, width * scale, height * scale);
+            canvas.toBlob((blob) => {
+              if (blob) resolve(blob);
+              else reject(new Error("canvas 导出失败（可能图片跨域污染）"));
+            }, "image/png");
+          } catch (e) { reject(e); }
+        };
+        img.onerror = () => reject(new Error("SVG 渲染失败"));
+        img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+      });
+    }
+
+    // 纯文本兜底（老书签无 HTML 且当前找不到该楼）：单张长图，超限等比缩小
+    function saveTextImage(bm, fname) {
+      const w = parentWin();
+      const W = 900, PAD = 56;
+      const bg = themeColor("--SmartThemeBlurTintColor", "#26222b");
+      const fg = themeColor("--SmartThemeBodyColor", "#f2ede6");
+      const accent = themeColor("--SmartThemeQuoteColor", "#e0a458");
+      const font = '"PingFang SC","Microsoft YaHei",sans-serif';
+      const meas = w.document.createElement("canvas").getContext("2d");
+      meas.font = `34px ${font}`;
+      const lines = [];
+      for (const para of String(bm.text || "").split("\n")) {
+        if (!para) { lines.push(""); continue; }
+        let cur = "";
+        for (const ch of para) {
+          if (meas.measureText(cur + ch).width > W - PAD * 2 && cur) { lines.push(cur); cur = ch; }
+          else cur += ch;
+        }
+        if (cur) lines.push(cur);
+      }
+      const lineH = 52, headH = 190, footH = 90;
+      const H = headH + lines.length * lineH + footH;
+      const scale = Math.min(1, 16000 / H, Math.sqrt(64000000 / (W * H)));
+      const canvas = w.document.createElement("canvas");
+      canvas.width = Math.round(W * scale); canvas.height = Math.round(H * scale);
+      const c = canvas.getContext("2d");
+      c.scale(scale, scale);
+      c.fillStyle = bg; c.fillRect(0, 0, W, H);
+      c.fillStyle = accent; c.fillRect(0, 0, W, 8);
+      c.fillStyle = fg;
+      c.font = `bold 40px ${font}`;
+      c.fillText(`${bm.name} · #${bm.mesid} 楼`, PAD, 84);
+      c.font = `26px ${font}`; c.globalAlpha = 0.75;
+      c.fillText(new Date(bm.time).toLocaleString() + (bm.note ? ` · ${bm.note}` : ""), PAD, 132);
+      c.globalAlpha = 1;
+      c.font = `34px ${font}`;
+      lines.forEach((ln, i) => c.fillText(ln, PAD, headH + i * lineH));
+      c.font = `24px ${font}`; c.globalAlpha = 0.6;
+      c.fillText("— 快捷拼盘 · 收藏书签", PAD, H - 36);
+      canvas.toBlob((blob) => {
+        if (blob) { downloadBlob(w, blob, fname); toastr.success("已保存图片（纯文本排版）"); }
+        else toastr.error("存图失败：canvas 导出为空");
+      }, "image/png");
+    }
+
+    async function saveImage(bm) {
+      const w = parentWin();
+      const fname = `书签-${bm.name}-${bm.mesid}楼.png`;
+      try {
+        let node = null, width = 0;
+        const mesEl = w.document.querySelector(`#chat .mes[mesid="${bm.mesid}"]`);
+        if (mesEl) {
+          // 当前界面找得到：直接克隆显示中的 DOM，所见即所得
+          node = mesEl.cloneNode(true);
+          inlineComputedStyles(mesEl, node);
+          pruneAndFixClone(mesEl, node);
+          sanitizeClone(node);
+          width = mesEl.offsetWidth || bm.width || 375;
+          node.style.margin = "0"; node.style.width = width + "px";
+          node.style.maxWidth = width + "px"; node.style.boxSizing = "border-box";
+          node.style.overflow = "hidden";
+          // 老书签顺手补存 HTML，之后不在显示范围也能原样存图
+          if (!bm.html) {
+            try {
+              const html = captureMesHtml(mesEl);
+              if (html) {
+                const list = load();
+                const hit = list.find((x) => String(x.mesid) === String(bm.mesid));
+                if (hit) { hit.html = html; hit.width = width; save(list); }
+              }
+            } catch (e) {}
+          }
+        } else if (bm.html) {
+          const tpl = w.document.createElement("template");
+          tpl.innerHTML = bm.html.trim();
+          node = tpl.content.firstElementChild;
+          width = bm.width || 375;
+          fixStoredHtmlNode(node);
+        }
+        if (!node) { saveTextImage(bm, fname); return; }
+        const dropped = await embedImages(node);
+        try {
+          const blob = await renderNodeToPng(node, width);
+          downloadBlob(w, blob, fname);
+          toastr.success(dropped ? `已保存图片（${dropped} 张图片跨域已降级）` : "已保存图片");
+        } catch (e) {
+          // 污染/渲染失败：去掉所有图片再试一次，仍失败退纯文本
+          node.querySelectorAll("img").forEach((im) => im.remove());
+          try {
+            const blob = await renderNodeToPng(node, width);
+            downloadBlob(w, blob, fname);
+            toastr.success("已保存图片（图片跨域已降级）");
+          } catch (e2) {
+            console.warn("[Quick-Platter] 存图渲染失败，退纯文本:", e2);
+            saveTextImage(bm, fname);
+          }
+        }
+      } catch (e) {
+        console.warn("[Quick-Platter] 存图失败，退纯文本:", e);
+        saveTextImage(bm, fname);
+      }
+    }
+
+    // v1.3.3: 面板改原生 DOM + 全 inline 样式。
+    // 旧版用 jQuery HTML 字符串 + 内嵌 <style>：style 若被 jQuery/ST 清理，
+    // overlay 就只是 body 末尾的普通 div，在 ST 固定高度布局里落在可视区外，
+    // 表现为「无报错、无面板」。inline 样式不依赖任何样式表，一定生效。
+    let cleanupListListeners = null;
+    function closeList() {
+      // v1.3.5: overlay 与 panel 是 documentElement 下的两个独立节点，一起移除
+      for (const id of [OVERLAY_ID, PANEL_ID]) {
+        try { parentWin().document.getElementById(id)?.remove(); } catch (e) {}
+        try { document.getElementById(id)?.remove(); } catch (e) {}
+      }
+      try { cleanupListListeners?.(); } catch (e) {}
+      cleanupListListeners = null;
+      repositionPanel = null;
+      openListEl = null;
+    }
+
+    function mkEl(doc, tag, style, text) {
+      const el = doc.createElement(tag);
+      if (style) el.style.cssText = style;
+      if (text != null) el.textContent = text;
+      return el;
+    }
+
+    const BM_BORDER = "1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25))";
+
+    // v1.3.7: 列表条目展示酒馆实际渲染效果（收藏时保存的渲染 HTML：
+    // 头像小图+名字+渲染正文，主题样式）；老书签无 HTML 时先尝试从
+    // 当前聊天补抓，补不到退纯文本。
+    // v1.3.9: 每条消息在条目内单独滑动看全文（正文区限高 260px +
+    // overflow-y:auto + overscroll-behavior:contain，滑到底不带动列表），
+    // 点条目/「放大查看」把条目区放大到 55vh 仍内滚；整个列表照常可滑。
+    // v1.4.0: 旧格式 HTML 特征（显示代码而非渲染内容）：含代码围栏、
+    // 转义的原始标签、前端代码块占位按钮等。命中且该楼当前可见时
+    // 自动重新抓取刷新，不再让旧样子一直留着。
+    function isStaleHtml(html) {
+      if (!html) return false;
+      const h = String(html);
+      return h.includes("```") ||
+        /&lt;\/?(div|span|p|pre|code|html|body)[\s&gt;]/i.test(h) ||
+        h.includes("显示前端代码块") ||
+        /<pre[\s>]/i.test(h) && /&lt;/.test(h);
+    }
+    function backfillHtml(b) {
+      if (b.html && !isStaleHtml(b.html)) return b.html;
+      try {
+        const mesEl = parentWin().document.querySelector(`#chat .mes[mesid="${b.mesid}"]`);
+        if (!mesEl) return "";
+        const html = captureMesHtml(mesEl);
+        if (html) {
+          b.html = html;
+          b.width = mesEl.offsetWidth || b.width || 0;
+          const list = load();
+          const hit = list.find((x) => String(x.mesid) === String(b.mesid));
+          if (hit && hit.html !== html) {
+            hit.html = html; hit.width = b.width; hit.time = Date.now(); save(list);
+          }
+        }
+        return html || b.html || "";
+      } catch (e) { return ""; }
+    }
+
+    function buildRenderedPreview(doc, b) {
+      const html = backfillHtml(b);
+      if (!html) return null;
+      try {
+        const tpl = doc.createElement("template");
+        tpl.innerHTML = html.trim();
+        const node = tpl.content.firstElementChild;
+        if (!node) return null;
+        fixStoredHtmlNode(node);
+        // 适配面板宽度：去掉非头像元素的固定 px 宽，头像保持小图
+        node.querySelectorAll("*").forEach((el) => {
+          const cls = String(el.className || "");
+          if (el.tagName === "IMG" || /avatar/i.test(cls)) return;
+          el.style.removeProperty("width");
+          el.style.removeProperty("min-width");
+          el.style.removeProperty("max-width");
+          el.style.removeProperty("flex-basis");
+        });
+        node.querySelectorAll(".mesAvatarWrapper img, .avatar img, img.avatar").forEach((img) => {
+          img.style.width = "40px"; img.style.height = "40px";
+          img.style.objectFit = "cover"; img.style.flex = "none";
+        });
+        node.querySelectorAll(".mesAvatarWrapper, .avatar").forEach((el) => {
+          el.style.width = "40px"; el.style.height = "40px";
+          el.style.flex = "none"; el.style.overflow = "hidden";
+        });
+        node.style.width = "100%";
+        node.style.maxWidth = "100%";
+        node.style.margin = "0";
+        node.style.boxSizing = "border-box";
+        node.style.overflow = "hidden";
+        node.style.pointerEvents = "none";
+
+        // v1.3.9: 正文区是条目自己的滚动窗，不再限高渐隐截断
+        const wrap = mkEl(doc, "div",
+          "position:relative;margin-top:6px;max-height:260px;overflow-y:auto;overflow-x:hidden;" +
+          "-webkit-overflow-scrolling:touch;overscroll-behavior:contain;touch-action:pan-y;" +
+          "border-radius:8px;scrollbar-width:thin;padding-right:4px;box-sizing:border-box;");
+        wrap.className = "qp-bm-preview qp-bm-itemscroll";
+        wrap.appendChild(node);
+
+        const holder = mkEl(doc, "div", "");
+        holder.appendChild(wrap);
+        const longText = String(b.text || "").length > 260;
+        const expandBtn = mkEl(doc, "button",
+          `width:100%;margin-top:6px;padding:6px;border-radius:8px;border:${BM_BORDER};background:transparent;color:inherit;font-size:13px;`,
+          "放大查看");
+        expandBtn.type = "button";
+        expandBtn.className = "qp-bm-expand";
+        expandBtn.style.display = longText ? "" : "none";
+        let expanded = false;
+        const toggleExpand = () => {
+          expanded = !expanded;
+          // 放大只是把条目滚动窗变高（55vh），仍在窗内滑动看全文，
+          // 不把整条消息撑进列表，避免列表被一条长消息占满。
+          wrap.style.maxHeight = expanded ? "55vh" : "260px";
+          expandBtn.textContent = expanded ? "收起" : "放大查看";
+          return expanded;
+        };
+        holder._qpToggleExpand = toggleExpand;
+        expandBtn.addEventListener("click", (e) => { e.stopPropagation(); toggleExpand(); });
+        holder.appendChild(expandBtn);
+        // 渲染后实测高度：内容没超滚动窗就不显示放大按钮、窗高随内容
+        const raf = parentWin().requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+        raf(() => {
+          try {
+            if (!expanded && node.scrollHeight <= 264) {
+              expandBtn.style.display = "none";
+              wrap.style.maxHeight = "none";
+            } else if (!expanded) {
+              expandBtn.style.display = "";
+            }
+          } catch (e) {}
+        });
+        return holder;
+      } catch (e) { return null; }
+    }
+
+    function renderList(listEl) {
+      const doc = listEl.ownerDocument;
+      listEl.textContent = "";
+      let all = [];
+      try {
+        all = load().filter(Boolean).sort((a, b) => (b.time || 0) - (a.time || 0));
+      } catch (e) {
+        listEl.appendChild(mkEl(doc, "div", "text-align:center;opacity:.8;padding:32px 0;", "书签读取失败：" + (e?.message || e)));
+        return;
+      }
+      const kw = keyword.trim().toLowerCase();
+      const filtered = kw ? all.filter((b) => (`${b.name || ""} ${b.text || ""} ${b.note || ""} ${b.mesid || ""}`).toLowerCase().includes(kw)) : all;
+      const shown = filtered.slice(0, page * PAGE_SIZE);
+      if (!filtered.length) {
+        listEl.appendChild(mkEl(doc, "div", "text-align:center;opacity:.7;padding:32px 0;",
+          all.length ? "没有匹配的书签" : "还没有收藏，长按消息滑到书签按钮即可收藏"));
+        try { repositionPanel?.(); } catch (e) {}
+        return;
+      }
+      for (const b of shown) {
+        const item = mkEl(doc, "div", `padding:12px;border:${BM_BORDER};border-radius:12px;margin-bottom:10px;cursor:pointer;`);
+        item.dataset.mesid = String(b.mesid ?? "");
+        const head = mkEl(doc, "div", "display:flex;justify-content:space-between;gap:8px;font-size:13px;opacity:.9;");
+        head.appendChild(mkEl(doc, "b", "", String(b.name || "未知")));
+        head.appendChild(mkEl(doc, "span", "", `#${b.mesid} 楼 · ${new Date(b.time || Date.now()).toLocaleString()}`));
+        item.appendChild(head);
+        if (b.note) item.appendChild(mkEl(doc, "div", "font-size:13px;margin-top:4px;color:var(--SmartThemeQuoteColor,#e0a458);", "📝 " + b.note));
+        const preview = buildRenderedPreview(doc, b);
+        let toggleFull = null;
+        if (preview) {
+          item.appendChild(preview);
+          toggleFull = preview._qpToggleExpand || null;
+        } else {
+          // v1.3.9: 纯文本老书签也全文放进条目滚动窗内单独滑动，
+          // 点条目在 260px / 55vh 窗高之间切换，不再截断摘要。
+          const bodyText = String(b.text || "");
+          const textEl = mkEl(doc, "div",
+            "margin-top:6px;font-size:14px;line-height:1.55;white-space:pre-wrap;word-break:break-word;" +
+            "max-height:260px;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;" +
+            "overscroll-behavior:contain;touch-action:pan-y;scrollbar-width:thin;padding-right:4px;box-sizing:border-box;",
+            bodyText);
+          textEl.className = "qp-bm-itemscroll";
+          item.appendChild(textEl);
+          let expanded = false;
+          toggleFull = () => {
+            expanded = !expanded;
+            textEl.style.maxHeight = expanded ? "55vh" : "260px";
+            return expanded;
+          };
+        }
+        const actions = mkEl(doc, "div", "display:flex;gap:8px;margin-top:10px;");
+        for (const [act, label] of [["jump", "跳转"], ["img", "存图"], ["note", "备注"], ["del", "删除"]]) {
+          const btn = mkEl(doc, "button", `flex:1;padding:8px;border-radius:9px;border:${BM_BORDER};background:transparent;color:inherit;`, label);
+          btn.type = "button";
+          btn.dataset.act = act;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const list = load();
+            const bm = list.find((x) => String(x.mesid) === String(b.mesid));
+            if (!bm) return;
+            if (act === "jump") jumpTo(bm);
+            else if (act === "img") saveImage(bm);
+            else if (act === "note") {
+              const note = parentWin().prompt("备注", bm.note || "");
+              if (note !== null) { bm.note = note.trim(); save(list); renderList(listEl); }
+            } else if (act === "del") {
+              removeBookmark(b.mesid);
+              renderList(listEl);
+            }
+          });
+          actions.appendChild(btn);
+        }
+        item.appendChild(actions);
+        // v1.3.8: 点击条目展开/收起完整消息，跳转只走「跳转」按钮
+        // v1.3.9: 条目内/列表滑动后松手的 click 不误触放大（位移>8px 忽略）
+        let downX = null, downY = null;
+        item.addEventListener("pointerdown", (e) => { downX = e.clientX; downY = e.clientY; });
+        item.addEventListener("click", (e) => {
+          if (downX !== null && Math.hypot(e.clientX - downX, e.clientY - downY) > 8) return;
+          try { toggleFull?.(); } catch (e2) {}
+        });
+        listEl.appendChild(item);
+      }
+      if (filtered.length > shown.length) {
+        const more = mkEl(doc, "button", `width:100%;padding:8px;border-radius:9px;border:${BM_BORDER};background:transparent;color:inherit;`,
+          `加载更多（${shown.length}/${filtered.length}）`);
+        more.type = "button";
+        more.addEventListener("click", () => { page++; renderList(listEl); });
+        listEl.appendChild(more);
+      }
+      try { repositionPanel?.(); } catch (e) {}
+      try { listEl._qpUpdateScrollbar?.(); } catch (e) {}
+    }
+
+    function openList() {
+      try {
+        const w = parentWin();
+        const p$ = parent$();
+        const pDoc = w.document;
+        const openedAt = Date.now();
+        closeList(); page = 1; keyword = "";
+
+        // v1.3.5: 照抄真机正常的预设面板/区间面板显示方案（用户建议）：
+        // jQuery 建 overlay append 到 body，overlay fixed 全屏 flex 居中，
+        // 内容是 overlay 内的静态子元素靠 flex 居中（不是 fixed 贴底），
+        // 底色 color-mix(BlurTint 92%) + backdrop-filter blur(16px)。
+        // 此前书签 panel 用 fixed bottom/像素定位落在可视区外；像素硬钉
+        // 只保留为 rect 异常时的兜底。
+        let $overlay = p$(`#${OVERLAY_ID}`, pDoc);
+        if (!$overlay.length) {
+          $overlay = p$(`<div id="${OVERLAY_ID}"></div>`);
+          pDoc.body.appendChild($overlay[0]);
+        }
+        $overlay.html(`
+          <div id="${PANEL_ID}" style="
+            background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #202025) 92%, transparent);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+            border-radius: 12px;
+            width: 560px;
+            max-width: 92vw;
+            max-height: 80vh;
+            display: flex;
+            flex-direction: column;
+            color: var(--SmartThemeBodyColor, #f2ede6);
+            font-size: 14px;
+            box-sizing: border-box;
+          ">
+            <div style="display:flex;gap:8px;padding:14px;flex-shrink:0;box-sizing:border-box;">
+              <input type="text" class="qp-bm-search" placeholder="搜索书签（角色/内容/备注/楼层）" style="
+                flex:1;min-width:0;padding:9px 12px;border-radius:10px;box-sizing:border-box;
+                border:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+                background:transparent;color:inherit;">
+              <button type="button" class="qp-bm-close" style="
+                padding:9px 14px;border-radius:10px;
+                border:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+                background:transparent;color:inherit;">关闭</button>
+            </div>
+            <div class="qp-bm-listwrap" style="position:relative;flex:1 1 auto;min-height:0;display:flex;box-sizing:border-box;">
+              <div class="qp-bm-list" style="flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:0 22px 14px 14px;box-sizing:border-box;scrollbar-width:none;"></div>
+              <div class="qp-bm-scrolltrack" style="position:absolute;top:2px;right:4px;bottom:8px;width:8px;border-radius:4px;background:rgba(127,127,127,.18);z-index:2;">
+                <div class="qp-bm-scrollthumb" style="position:absolute;left:0;top:0;width:8px;min-height:36px;border-radius:4px;background:var(--SmartThemeQuoteColor,#e0a458);opacity:.85;cursor:pointer;touch-action:none;"></div>
+              </div>
+            </div>
+            <div style="flex-shrink:0;padding:8px 14px 12px;font-size:11px;opacity:.55;text-align:center;box-sizing:border-box;">书签只随聊天文件保存（换浏览器/设备打开同一聊天可同步查看）</div>
+          </div>
+        `)
+          .css("display", "flex")
+          .css("position", "fixed")
+          .css("top", "0")
+          .css("left", "0")
+          .css("width", "100%")
+          .css("height", "100vh")
+          .css("background", "rgba(0,0,0,0.5)")
+          .css("z-index", "10001")
+          .css("align-items", "center")
+          .css("justify-content", "center");
+
+        const overlay = $overlay[0];
+        const panel = pDoc.getElementById(PANEL_ID);
+        const listEl = $overlay.find(".qp-bm-list")[0];
+        const search = $overlay.find(".qp-bm-search")[0];
+        openListEl = listEl;
+
+        $overlay.off("click.qpbm").on("click.qpbm", function (e) {
+          // 打开后 400ms 内忽略背景 click：停留触发后松手的合成 click
+          if (e.target === this && Date.now() - openedAt > 400) closeList();
+        });
+        // v1.3.6: 面板内触摸不冒泡，避免轮盘/长按/编辑守卫拦截列表滚动；
+        // 背景触摸滑动不带动下层聊天滚动。
+        for (const ev of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+          panel.addEventListener(ev, (e) => e.stopPropagation(), { passive: true });
+        }
+        overlay.addEventListener("touchmove", (e) => {
+          if (e.target === overlay) e.preventDefault();
+        }, { passive: false });
+        // v1.3.8: 滚动照抄真机正常的预设面板（.pt-quick-menu-content:
+        // overflow-y:auto;flex:1 1 auto;min-height:0，面板只 max-height:80vh），
+        // 撤掉 v1.3.7 手动 touch 滚动——其 preventDefault 会锁死原生滚动。
+        // 右侧可见滑动条只保留自绘 track/thumb（可拖、点 track 跳转）；
+        // v1.3.9: v1.3.8 同时注入 webkit 原生滚动条样式，真机展开时右边
+        // 出现两个滑动条。现隐藏列表原生滚动条（scrollbar-width:none +
+        // ::-webkit-scrollbar{display:none}），只剩自绘一个；条目内滚动区
+        // 用 4px 细滚动条与列表区分。样式元素已存在时也更新内容，
+        // 避免旧版注入的样式残留。
+        (() => {
+          let st = pDoc.getElementById("qp-bm-scrollbar-style");
+          if (!st) {
+            st = pDoc.createElement("style");
+            st.id = "qp-bm-scrollbar-style";
+            pDoc.head.appendChild(st);
+          }
+          st.textContent =
+            ".qp-bm-list{scrollbar-width:none}" +
+            ".qp-bm-list::-webkit-scrollbar{display:none;width:0;height:0}" +
+            ".qp-bm-itemscroll{scrollbar-width:thin}" +
+            ".qp-bm-itemscroll::-webkit-scrollbar{width:4px}" +
+            ".qp-bm-itemscroll::-webkit-scrollbar-track{background:transparent}" +
+            ".qp-bm-itemscroll::-webkit-scrollbar-thumb{background:rgba(160,160,160,.55);border-radius:2px}";
+          const track = $overlay.find(".qp-bm-scrolltrack")[0];
+          const thumb = $overlay.find(".qp-bm-scrollthumb")[0];
+          const update = () => {
+            const raf = w.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
+            raf(() => {
+              try {
+                const sh = listEl.scrollHeight, ch = listEl.clientHeight;
+                const trackH = track.clientHeight || Math.max(0, ch - 10);
+                if (!trackH || sh <= ch + 1) { track.style.display = "none"; return; }
+                track.style.display = "";
+                const thumbH = Math.max(36, Math.round(trackH * ch / sh));
+                const maxTop = trackH - thumbH;
+                thumb.style.height = thumbH + "px";
+                thumb.style.top = Math.round(maxTop * listEl.scrollTop / (sh - ch)) + "px";
+              } catch (e) {}
+            });
+          };
+          listEl._qpUpdateScrollbar = update;
+          listEl.addEventListener("scroll", update, { passive: true });
+          // 拖动 thumb / 点 track 跳转
+          let dragY = null, dragScroll = 0;
+          const scrollToTrackY = (clientY) => {
+            const r = track.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)));
+            listEl.scrollTop = ratio * (listEl.scrollHeight - listEl.clientHeight);
+          };
+          thumb.addEventListener("pointerdown", (e) => {
+            dragY = e.clientY; dragScroll = listEl.scrollTop;
+            try { thumb.setPointerCapture(e.pointerId); } catch (_) {}
+            e.preventDefault(); e.stopPropagation();
+          });
+          thumb.addEventListener("pointermove", (e) => {
+            if (dragY === null) return;
+            const trackH = track.clientHeight || 1;
+            const scale = (listEl.scrollHeight - listEl.clientHeight) / Math.max(1, trackH - thumb.offsetHeight);
+            listEl.scrollTop = dragScroll + (e.clientY - dragY) * scale;
+            e.preventDefault();
+          });
+          const endDrag = () => { dragY = null; };
+          thumb.addEventListener("pointerup", endDrag);
+          thumb.addEventListener("pointercancel", endDrag);
+          track.addEventListener("pointerdown", (e) => {
+            if (e.target === thumb) return;
+            scrollToTrackY(e.clientY); e.preventDefault(); e.stopPropagation();
+          });
+          update();
+        })();
+        $overlay.find(".qp-bm-close").off("click").on("click", closeList);
+        search.addEventListener("input", () => { keyword = search.value; page = 1; renderList(listEl); });
+
+        try { renderList(listEl); }
+        catch (e) {
+          listEl.textContent = "";
+          listEl.appendChild(mkEl(pDoc, "div", "text-align:center;opacity:.8;padding:32px 0;",
+            "书签列表渲染失败：" + (e?.message || e)));
+        }
+
+        // 兜底：rAF 复核 panel rect 在视口内；异常才启用像素硬钉
+        // （panel 移到 documentElement 独立节点，显式像素 top/left/width，
+        // 按 rect 偏差反向修正，不透明底色，z-index 100000）。
+        let pinned = false;
+        const pixelPin = () => {
+          if (!panel.isConnected) return;
+          const vv = w.visualViewport;
+          const iw = w.innerWidth || pDoc.documentElement.clientWidth || 375;
+          const ih = w.innerHeight || pDoc.documentElement.clientHeight || 600;
+          const viewLeft = vv ? vv.offsetLeft : 0;
+          const viewBottom = vv ? vv.offsetTop + vv.height : ih;
+          if (!pinned) {
+            pinned = true;
+            pDoc.documentElement.appendChild(panel);
+            panel.style.position = "fixed";
+            panel.style.zIndex = "100000";
+            panel.style.margin = "0";
+            panel.style.background = "#26222b";
+          }
+          panel.style.width = iw + "px";
+          panel.style.maxWidth = iw + "px";
+          panel.style.maxHeight = Math.round(ih * 0.82) + "px";
+          const ph = panel.offsetHeight || panel.getBoundingClientRect().height || 180;
+          let leftPx = viewLeft;
+          let topPx = viewBottom - ph;
+          panel.style.left = leftPx + "px";
+          panel.style.top = topPx + "px";
+          for (let i = 0; i < 3; i++) {
+            const r = panel.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) break;
+            const dx = r.left - viewLeft;
+            const dy = r.bottom - viewBottom;
+            if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) break;
+            leftPx -= dx;
+            topPx -= dy;
+            panel.style.left = leftPx + "px";
+            panel.style.top = topPx + "px";
+          }
+        };
+        const checkVisible = () => {
+          try {
+            if (!panel.isConnected || !overlay.isConnected) {
+              toastr.error("书签面板诊断：节点已被移除（isConnected=false）");
+              return;
+            }
+            if (pinned) { pixelPin(); return; }
+            const r = panel.getBoundingClientRect();
+            const ih = w.innerHeight || 0;
+            const iw = w.innerWidth || 0;
+            const ok = r.width > 0 && r.height > 0 &&
+              r.bottom <= ih + 2 && r.top >= -2 && r.left >= -2 && r.right <= iw + 2;
+            if (!ok) {
+              pixelPin();
+              const r2 = panel.getBoundingClientRect();
+              const ok2 = r2.width > 0 && r2.height > 0 &&
+                r2.bottom <= ih + 2 && r2.top >= -2;
+              if (!ok2) {
+                toastr.error(`书签面板诊断：panel rect top=${Math.round(r2.top)} bottom=${Math.round(r2.bottom)} left=${Math.round(r2.left)} right=${Math.round(r2.right)} ${Math.round(r2.width)}x${Math.round(r2.height)}，innerHeight=${ih} innerWidth=${iw}`);
+              }
+            }
+          } catch (e) {}
+        };
+        repositionPanel = () => {
+          if (typeof w.requestAnimationFrame === "function") w.requestAnimationFrame(checkVisible);
+          else setTimeout(checkVisible, 16);
+        };
+        const onResize = () => checkVisible();
+        try { w.addEventListener("resize", onResize); } catch (e) {}
+        try { w.visualViewport?.addEventListener("resize", onResize); } catch (e) {}
+        cleanupListListeners = () => {
+          try { w.removeEventListener("resize", onResize); } catch (e) {}
+          try { w.visualViewport?.removeEventListener("resize", onResize); } catch (e) {}
+        };
+        repositionPanel();
+      } catch (e) {
+        console.error("[Quick-Platter] 书签面板打开失败:", e);
+        try { toastr.error("书签面板打开失败：" + (e?.message || e)); } catch (_) {}
+      }
+    }
+
+    return { toggle, isBookmarked, openList, load, saveImage };
   })();
 
   // =========================================================
@@ -2170,7 +3214,7 @@
       { id: "editOrConfirm", angle: 180, icon: "fa-pencil" },
       { id: "openPresetQuickMenu", angle: 225, icon: "fa-list" },
       { id: "scrollToBottom", angle: 270, icon: "fa-arrow-down" },
-      { id: "openPresetSettings", angle: 315, icon: "fa-tags" },
+      { id: "toggleBookmark", angle: 315, icon: "fa-bookmark" },
     ];
 
     let touchTimer = null;
@@ -2185,6 +3229,13 @@
     let isEditingMode = false;
     let editingMesElement = null;
     let isBound = false;
+    // 书签停留打开列表：容错计时（微抖滑出不清零）
+    let bookmarkDwellTimer = null;   // 50ms tick
+    let bookmarkDwellAccum = 0;      // 在按钮区内累计停留 ms
+    let bookmarkDwellOutMs = 0;      // 连续滑出 ms，>=200 才清零
+    let bookmarkDwellFired = false;  // 已触发开列表，松手不误收藏
+    const BOOKMARK_DWELL_MS = 450;
+    const BOOKMARK_DWELL_GRACE_MS = 200;
 
     const mapValue = (v, fl, fh, tl, th) => tl + ((th - tl) * (Math.max(fl, Math.min(v, fh)) - fl)) / (fh - fl);
 
@@ -2197,6 +3248,7 @@
 #${MENU_CONTAINER_ID}{position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999;pointer-events:none;display:none}
 .${BUTTON_CLASS}{position:absolute;width:44px;height:44px;background:color-mix(in srgb, var(--SmartThemeBlurTintColor) 88%, transparent);backdrop-filter:blur(var(--SmartThemeBlurStrength, 8px));color:var(--SmartThemeBodyColor);border:1.5px solid var(--SmartThemeBorderColor);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px;pointer-events:auto;transition:transform .15s cubic-bezier(.25,.1,.25,1),background .15s,border-color .15s;transform:translate(-50%,-50%);box-shadow:0 4px 15px rgba(0,0,0,0.35)}
 .${BUTTON_CLASS}.${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 45%, var(--SmartThemeBlurTintColor));border-color:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor));color:var(--SmartThemeBodyColor)}
+.${BUTTON_CLASS}.dwell-fired{transform:translate(-50%,-50%) scale(1.5) !important;border-color:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor))}
 .${BUTTON_CLASS}[data-id='deleteMessage'].${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeEmColor, var(--SmartThemeQuoteColor)) 55%, var(--SmartThemeBlurTintColor));border-color:var(--SmartThemeEmColor, var(--SmartThemeQuoteColor))}
 </style>`;
       p$(pDoc.head).append(styles);
@@ -2284,138 +3336,193 @@
       } else toastr.error("删除失败");
     }
 
-    // ===== 编辑定位：scrollTop setter 守卫 =====
-    // 思路（借鉴柏宝箱的定位技巧，自己实现）：编辑进/出时 ST 会程序化写
-    // #chat.scrollTop（focus scrollIntoView 跳顶、退出滚到底），事后纠正压不住。
-    // 改为在 Element.prototype 的 scrollTop setter 上装守卫：守卫窗口内拦截
-    // #chat 上偏离锚点的程序化写入直接吞掉；用户 wheel/触摸滑动立即放行并解除。
-    // 守卫只在窗口内生效，结束恢复原 descriptor，不影响其他扩展。
-    const scrollGuard = {
+    // ===== 编辑定位 v2：focus 抑制 + 会话级守卫 =====
+    // 调研结论：Chrome 移动端 textarea focus 的滚动是浏览器内部行为，
+    // 不经 scrollTop setter，事后纠正拦不住。解法（借鉴柏宝箱思路，自己实现）：
+    // 1) patch focus：#curEditTextarea 程序化 focus 注入 preventScroll；
+    // 2) scrollTop setter 守卫 init 装一次常驻，编辑会话期间 active；
+    // 3) resize/visualViewport 变化时按消息偏移锚点恢复；
+    // 4) 触摸改意图制，用户滑动只让行 700ms 不拆守卫；
+    // 5) 原生 ✓/取消退出也走快照恢复。
+    const editGuard = {
       installed: false,
-      active: false,
       chat: null,
-      anchor: 0,
-      tolerance: 2,
-      originalDesc: null,
-      originalScrollIntoView: null,
-      timer: null,
-      observer: null,
-      cleanupFns: [],
+      anchorMesid: null,
+      anchorDist: 0,       // 消息底部距 #chat 顶边（视口坐标）
+      anchorScrollTop: 0,
+      activeUntil: 0,
+      userIntentUntil: 0,
+      bypass: false,
+      origDesc: null,
+      timers: [],
 
-      install(w) {
-        if (this.installed) return true;
-        const proto = w.Element?.prototype;
-        if (!proto) return false;
-        const desc = Object.getOwnPropertyDescriptor(proto, "scrollTop");
-        if (!desc || typeof desc.set !== "function" || typeof desc.get !== "function") return false;
-        this.originalDesc = desc;
-        const guard = this;
-        try {
-          Object.defineProperty(proto, "scrollTop", {
-            configurable: true,
-            enumerable: desc.enumerable,
-            get() { return desc.get.call(this); },
-            set(v) {
-              if (guard.active && this === guard.chat
-                  && Math.abs(Number(v) - guard.anchor) > guard.tolerance) {
-                return; // 吞掉偏离锚点的程序化写入
-              }
-              desc.set.call(this, v);
-            },
-          });
-        } catch (e) { return false; }
-        // focus 的 scrollIntoView 走浏览器内部滚动、不经 setter，一并拦截
-        if (typeof proto.scrollIntoView === "function") {
-          this.originalScrollIntoView = proto.scrollIntoView;
-          const orig = this.originalScrollIntoView;
-          proto.scrollIntoView = function (...args) {
-            if (guard.active && guard.chat && guard.chat.contains(this)) return;
-            return orig.apply(this, args);
-          };
-        }
-        this.installed = true;
-        return true;
+      isActive() {
+        const w = parentWin();
+        return !!w.document.querySelector("#curEditTextarea") || Date.now() < this.activeUntil;
       },
 
-      uninstall(w) {
-        if (!this.installed) return;
-        const proto = w.Element?.prototype;
-        try {
-          if (proto && this.originalDesc) Object.defineProperty(proto, "scrollTop", this.originalDesc);
-          if (proto && this.originalScrollIntoView) proto.scrollIntoView = this.originalScrollIntoView;
-        } catch (e) {}
-        this.installed = false;
-        this.originalDesc = null;
-        this.originalScrollIntoView = null;
-      },
-
-      // 开启守卫窗口：锚点为当前 scrollTop，duration 后自动解除并卸载
-      arm(w, chat, duration = 2000) {
-        this.disarm(w);
-        if (!this.install(w)) return false;
+      snapshot(el) {
+        const w = parentWin();
+        const chat = w.document.querySelector(EXT.selectors.chat);
+        if (!chat || !el) return;
         this.chat = chat;
-        this.anchor = chat.scrollTop;
-        this.active = true;
-
-        const release = () => this.disarm(w);
-        let touchY = null;
-        const onWheel = () => release();
-        const onTouchStart = (ev) => { touchY = ev.touches?.[0]?.clientY ?? null; };
-        const onTouchMove = (ev) => {
-          const y = ev.touches?.[0]?.clientY;
-          if (touchY !== null && y !== undefined && Math.abs(y - touchY) > 12) release();
-        };
-        chat.addEventListener("wheel", onWheel, true);
-        chat.addEventListener("touchstart", onTouchStart, true);
-        chat.addEventListener("touchmove", onTouchMove, true);
-        this.cleanupFns.push(() => {
-          chat.removeEventListener("wheel", onWheel, true);
-          chat.removeEventListener("touchstart", onTouchStart, true);
-          chat.removeEventListener("touchmove", onTouchMove, true);
-        });
-
-        // 浏览器内部滚动（focus 等）绕过 setter 时，靠 observer/定时把位置拉回锚点
-        const restore = () => {
-          if (!this.active) return;
-          if (Math.abs(chat.scrollTop - this.anchor) > this.tolerance) {
-            this.originalDesc.set.call(chat, this.anchor);
-          }
-        };
-        this.restore = restore;
-        if (typeof w.MutationObserver === "function") {
-          this.observer = new w.MutationObserver(restore);
-          this.observer.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
-        }
-        const onFocusIn = () => { restore(); setTimeout(restore, 50); setTimeout(restore, 150); };
-        chat.addEventListener("focusin", onFocusIn, true);
-        this.cleanupFns.push(() => chat.removeEventListener("focusin", onFocusIn, true));
-        [0, 50, 120, 250, 450, 800, 1200, 1600].forEach((ms) => setTimeout(restore, ms));
-        w.requestAnimationFrame?.(() => { restore(); w.requestAnimationFrame?.(restore); });
-
-        this.timer = setTimeout(release, duration);
-        return true;
+        this.anchorMesid = el.getAttribute?.("mesid");
+        const cr = chat.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        this.anchorDist = er.bottom - cr.top;
+        this.anchorScrollTop = chat.scrollTop;
       },
 
-      disarm(w) {
-        if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-        if (this.observer) { this.observer.disconnect(); this.observer = null; }
-        this.cleanupFns.forEach((fn) => { try { fn(); } catch (e) {} });
-        this.cleanupFns = [];
-        this.active = false;
-        this.chat = null;
-        this.uninstall(w);
+      restore() {
+        const w = parentWin();
+        const chat = this.chat || w.document.querySelector(EXT.selectors.chat);
+        if (!chat || !this.isActive()) return;
+        if (Date.now() < this.userIntentUntil) return;
+        let target = this.anchorScrollTop;
+        if (this.anchorMesid !== null && this.anchorMesid !== undefined) {
+          const el = w.document.querySelector(`#chat .mes[mesid="${this.anchorMesid}"]`);
+          if (el) {
+            const cr = chat.getBoundingClientRect();
+            const er = el.getBoundingClientRect();
+            const contentBottom = chat.scrollTop + (er.bottom - cr.top);
+            target = contentBottom - this.anchorDist;
+          }
+        }
+        if (Math.abs(chat.scrollTop - target) > 2) {
+          this.bypass = true;
+          try {
+            if (this.origDesc) this.origDesc.set.call(chat, target);
+            else chat.scrollTop = target;
+          } finally { this.bypass = false; }
+          this.anchorScrollTop = chat.scrollTop;
+        }
+      },
+
+      scheduleRestore() {
+        const w = parentWin();
+        w.requestAnimationFrame?.(() => this.restore());
+        [0, 50, 160, 360, 800].forEach((ms) => {
+          const t = setTimeout(() => this.restore(), ms);
+          this.timers.push(t);
+        });
+      },
+
+      arm(el, holdMs = 5000) {
+        this.snapshot(el);
+        this.activeUntil = Date.now() + holdMs;
+        this.scheduleRestore();
+      },
+
+      install() {
+        if (this.installed) return;
+        const w = parentWin();
+        const proto = w.Element?.prototype;
+        if (!proto) return;
+        this.installed = true;
+        const guard = this;
+
+        // scrollTop setter 守卫（常驻，带标记防重复/防与柏宝箱叠罗汉）
+        const desc = Object.getOwnPropertyDescriptor(proto, "scrollTop");
+        if (desc?.set && !desc.set.__quickPlatterGuard) {
+          this.origDesc = desc;
+          const setter = function (v) {
+            if (!guard.bypass && guard.chat && this === guard.chat && guard.isActive()
+                && Date.now() >= guard.userIntentUntil
+                && Math.abs(Number(v) - guard.anchorScrollTop) > 2) {
+              return; // 吞掉偏离锚点的程序化写入
+            }
+            return desc.set.call(this, v);
+          };
+          setter.__quickPlatterGuard = true;
+          try {
+            Object.defineProperty(proto, "scrollTop", { configurable: true, enumerable: desc.enumerable, get: desc.get, set: setter });
+          } catch (e) {}
+        } else if (desc?.set) {
+          this.origDesc = desc; // 已有守卫（含柏宝箱），不叠加
+        }
+
+        // focus 层：编辑框程序化 focus 注入 preventScroll
+        const hproto = w.HTMLElement?.prototype;
+        if (hproto && !hproto.focus.__quickPlatterGuard) {
+          const origFocus = hproto.focus;
+          const patched = function (opts) {
+            if (this.id === "curEditTextarea") {
+              const merged = { ...(opts || {}), preventScroll: true };
+              const r = origFocus.call(this, merged);
+              guard.scheduleRestore();
+              return r;
+            }
+            return origFocus.call(this, opts);
+          };
+          patched.__quickPlatterGuard = true;
+          hproto.focus = patched;
+        }
+
+        const doc = w.document;
+        // 进入编辑：原生按钮点击前快照
+        doc.addEventListener("click", (e) => {
+          const editBtn = e.target.closest?.(".mes_edit");
+          const doneBtn = e.target.closest?.(".mes_edit_done, .mes_edit_cancel");
+          const card = e.target.closest?.(".mes");
+          if (editBtn && card) guard.arm(card, 60000);
+          else if (doneBtn && card) { guard.arm(card, 5000); }
+        }, true);
+
+        // 编辑框出现/消失维护会话
+        if (typeof w.MutationObserver === "function") {
+          let hadEditor = false;
+          const mo = new w.MutationObserver(() => {
+            const has = !!doc.querySelector("#curEditTextarea");
+            if (has && !hadEditor) { guard.activeUntil = Date.now() + 60000; guard.scheduleRestore(); }
+            if (!has && hadEditor) { guard.activeUntil = Date.now() + 5000; guard.scheduleRestore(); }
+            hadEditor = has;
+          });
+          const chat = doc.querySelector(EXT.selectors.chat);
+          if (chat) mo.observe(chat, { childList: true, subtree: true });
+          else mo.observe(doc.body, { childList: true, subtree: true });
+        }
+
+        // 键盘弹起/收起、尺寸变化时恢复
+        const onResize = () => { if (guard.isActive()) guard.scheduleRestore(); };
+        w.addEventListener("resize", onResize);
+        w.visualViewport?.addEventListener?.("resize", onResize);
+        w.visualViewport?.addEventListener?.("scroll", onResize);
+        if (typeof w.ResizeObserver === "function") {
+          const chat = doc.querySelector(EXT.selectors.chat);
+          if (chat) new w.ResizeObserver(onResize).observe(chat);
+        }
+
+        // 触摸意图制：用户在聊天区滑动让行 700ms，过期锚点跟随；编辑框内触摸不算
+        let touchY = null;
+        doc.addEventListener("touchstart", (e) => {
+          if (e.target.closest?.("#curEditTextarea")) { touchY = null; return; }
+          touchY = e.touches?.[0]?.clientY ?? null;
+        }, true);
+        doc.addEventListener("touchmove", (e) => {
+          if (touchY === null || e.target.closest?.("#curEditTextarea")) return;
+          const y = e.touches?.[0]?.clientY;
+          if (y !== undefined && Math.abs(y - touchY) > 12) {
+            guard.userIntentUntil = Date.now() + 700;
+            setTimeout(() => {
+              // 意图期结束：锚点跟随用户当前位置
+              const chat = doc.querySelector(EXT.selectors.chat);
+              if (chat && guard.anchorMesid !== null) {
+                const el = doc.querySelector(`#chat .mes[mesid="${guard.anchorMesid}"]`);
+                if (el) guard.snapshot(el);
+              }
+            }, 720);
+          }
+        }, true);
+        doc.addEventListener("wheel", () => { guard.userIntentUntil = Date.now() + 700; }, true);
+        log("编辑定位守卫已安装");
       },
     };
 
-    // 编辑进/出：先开守卫锁住当前 scrollTop，再触发 ST 的编辑切换
+    // 编辑进/出：先快照开守卫，再触发 ST 的编辑切换
     function preserveScrollAround(el, action) {
-      const w = parentWin();
-      const chat = w.document.querySelector(EXT.selectors.chat);
-      if (!chat || !el) { action(); return; }
-      scrollGuard.arm(w, chat, 2000);
+      editGuard.arm(el, 60000);
       action();
-      // 动作后立刻拉回一次，覆盖同步滚动
-      scrollGuard.restore?.();
+      editGuard.scheduleRestore();
     }
 
     function editOrConfirm() {
@@ -2445,6 +3552,52 @@
       return false;
     }
 
+    function resetBookmarkDwell() {
+      if (bookmarkDwellTimer) { clearInterval(bookmarkDwellTimer); bookmarkDwellTimer = null; }
+      bookmarkDwellAccum = 0;
+      bookmarkDwellOutMs = 0;
+    }
+
+    function fireBookmarkDwell() {
+      bookmarkDwellFired = true;
+      resetBookmarkDwell();
+      try { parentWin().navigator?.vibrate?.(40); } catch (e) {}
+      const $btn = parent$()(`#${MENU_CONTAINER_ID} .${BUTTON_CLASS}[data-id="toggleBookmark"]`);
+      $btn.addClass("dwell-fired");
+      // 放大反馈一瞬再开列表；menuVisible 先关，松手不会误触发收藏
+      setTimeout(() => {
+        $btn.removeClass("dwell-fired");
+        parent$()(`#${MENU_CONTAINER_ID}`).hide();
+        menuVisible = false; selectedButton = null; longPressedCard = null;
+        Bookmarks.openList();
+      }, 140);
+    }
+
+    // 停留判定：手指进入书签按钮区（半径放宽）开始累计，
+    // 短暂滑出（<200ms，手指微抖）不清零，累计 450ms 触发。
+    // 用 interval tick 而非 touchmove，手指静止停留也能计时。
+    function updateBookmarkDwell() {
+      if (bookmarkDwellFired || !menuVisible) return;
+      const bm = buttonDataCache.find((b) => parent$()(b.element).data("id") === "toggleBookmark");
+      if (!bm) return;
+      const dist = Math.hypot(bm.center.x - fingerCoords.x, bm.center.y - fingerCoords.y);
+      const inZone = dist < bm.radius + 16;
+      if (inZone && !bookmarkDwellTimer) {
+        bookmarkDwellTimer = setInterval(() => {
+          if (!menuVisible || bookmarkDwellFired) { resetBookmarkDwell(); return; }
+          const d = Math.hypot(bm.center.x - fingerCoords.x, bm.center.y - fingerCoords.y);
+          if (d < bm.radius + 16) {
+            bookmarkDwellAccum += 50;
+            bookmarkDwellOutMs = 0;
+            if (bookmarkDwellAccum >= BOOKMARK_DWELL_MS) fireBookmarkDwell();
+          } else {
+            bookmarkDwellOutMs += 50;
+            if (bookmarkDwellOutMs >= BOOKMARK_DWELL_GRACE_MS) resetBookmarkDwell();
+          }
+        }, 50);
+      }
+    }
+
     function updateScales() {
       let sel = null;
       for (const b of buttonDataCache) {
@@ -2460,6 +3613,7 @@
       }
       selectedButton = sel;
       animationFrameId = null;
+      updateBookmarkDwell();
     }
 
     function onTouchMove(e) {
@@ -2531,11 +3685,19 @@
           buttonDataCache.push({ element: this, center: { x: fL, y: fT }, radius: 22 });
         });
 
+        bookmarkDwellFired = false;
+        resetBookmarkDwell();
+        // 书签按钮图标状态：已收藏实心+高亮
+        const mesid = longPressedCard?.getAttribute?.("mesid");
+        const $bm = $c.find(`.${BUTTON_CLASS}[data-id="toggleBookmark"] i`);
+        $bm.attr("class", Bookmarks.isBookmarked(mesid) ? "fa-solid fa-bookmark" : "fa-regular fa-bookmark");
         $c.show();
       }, LONG_PRESS_DURATION);
     }
 
     function onTouchEnd() {
+      resetBookmarkDwell();
+      if (bookmarkDwellFired) { bookmarkDwellFired = false; isPossiblyLongPress = false; return; }
       if (animationFrameId) {
         parentWin().cancelAnimationFrame(animationFrameId);
         animationFrameId = null;
@@ -2575,9 +3737,15 @@
               case "openPresetQuickMenu":
                 PresetTagger.openQuickMenu();
                 break;
-              case "openPresetSettings":
-                // reserved
+              case "toggleBookmark": {
+                const nowOn = Bookmarks.toggle(longPressedCard);
+                // 立即同步轮盘图标，不等下次长按重开
+                try {
+                  parent$()(`#${MENU_CONTAINER_ID} .${BUTTON_CLASS}[data-id="toggleBookmark"] i`)
+                    .attr("class", nowOn ? "fa-solid fa-bookmark" : "fa-regular fa-bookmark");
+                } catch (e) {}
                 break;
+              }
             }
           } catch (err) {
             console.error(`${EXT.logPrefix} RadialMenu error:`, err);
@@ -2614,6 +3782,7 @@
     async function init() {
       injectMenuStyles();
       createMenuUI();
+      try { editGuard.install(); } catch (e) { console.warn(EXT.logPrefix, "editGuard install failed", e); }
       setTimeout(() => PresetTagger.init(), 800);
       bindChatEventsWithRetry();
     }
