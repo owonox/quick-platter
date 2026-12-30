@@ -59,6 +59,9 @@
     // - UI 状态（字号/折叠/滚动位置）：localStorage，丢了也无所谓
     // - extensionSettings.presetTagger 仅作旧数据迁移来源，迁完清理
     const UI_STORAGE_KEY = "quickPlatter_ui_v1";
+    const BEAUTIFY_OVERLAY_ID = "qp-beautify-overlay";
+    const NIGHT_DIM_ID = "qp-night-dim";
+    const READING_FONT_STYLE_ID = "qp-reading-font-style";
     const LEGACY_LS_KEY = "presetTagger_settings";
 
     const PLACEHOLDER_PROMPT_IDS = [
@@ -73,7 +76,7 @@
     ];
 
     let isInitialized = false;
-    let uiState = { fontSizeLevel: 0, quickMenuState: {}, groupCollapseState: {} };
+    let uiState = { fontSizeLevel: 0, quickMenuState: {}, groupCollapseState: {}, beautify: { night: false, dim: 35, fontScale: 100 } };
     let legacySettings = null; // 旧 extensionSettings.presetTagger，迁移后置 null
     const groupsCache = new Map(); // presetName -> groups[]
     const persistTimers = new Map();
@@ -600,7 +603,21 @@
     // 旧代码里 saveSettings() 的调用点大多是 UI 状态变更，统一走 localStorage 节流保存
     function saveSettings() { saveUiState(); }
 
+    // 美化设置校验：非法值回默认，范围钳制（暗度 10-85、阅读字号 90-160 每档 10）
+    function normalizeBeautify(raw) {
+      const b = (raw && typeof raw === "object") ? raw : {};
+      const dim = Number(b.dim);
+      const fontScale = Number(b.fontScale);
+      return {
+        night: b.night === true,
+        dim: Number.isFinite(dim) ? clamp(Math.round(dim), 10, 85) : 35,
+        fontScale: Number.isFinite(fontScale) ? clamp(Math.round(fontScale / 10) * 10, 90, 160) : 100,
+      };
+    }
+
+    let uiStateLoaded = false;
     function loadUiState() {
+      uiStateLoaded = true;
       try {
         const raw = localStorage.getItem(UI_STORAGE_KEY);
         if (raw) {
@@ -609,6 +626,7 @@
             fontSizeLevel: Number(parsed.fontSizeLevel) || 0,
             quickMenuState: parsed.quickMenuState || {},
             groupCollapseState: parsed.groupCollapseState || {},
+            beautify: normalizeBeautify(parsed.beautify),
           };
           return;
         }
@@ -699,6 +717,163 @@
       uiState.fontSizeLevel = clamp(uiState.fontSizeLevel + delta, -3, 5);
       applyFontSize();
       saveSettings();
+    }
+
+    // ========== 美化：夜间调暗 + 阅读字号 ==========
+    // 运行时零常驻开销：夜间只挂一层静态半透明黑 overlay（不挡触摸），
+    // 阅读字号只注入一条 CSS 规则；不用反色滤镜、不改主题变量
+    // （用户主题有 CSS 写死颜色），无定时器/轮询/观察器。
+    function applyBeautify() {
+      uiState.beautify = normalizeBeautify(uiState.beautify);
+      const { night, dim, fontScale } = uiState.beautify;
+      const doc = parentWin().document;
+
+      let dimEl = doc.getElementById(NIGHT_DIM_ID);
+      if (night) {
+        if (!dimEl) {
+          dimEl = doc.createElement("div");
+          dimEl.id = NIGHT_DIM_ID;
+          doc.body.appendChild(dimEl);
+        }
+        // z-index 盖住聊天与酒馆界面（轮盘 9999），低于各面板 overlay（10001），
+        // 美化面板在它之上，滑杆可拖、效果实时可见
+        dimEl.style.cssText = `position:fixed;top:0;left:0;width:100%;height:100vh;background:#000;opacity:${dim / 100};pointer-events:none;z-index:10000;`;
+      } else if (dimEl) {
+        dimEl.remove();
+      }
+
+      // 字号规则与夜间正文提亮合并在同一个 style 元素管理，不叠加多个 style：
+      // 字号 100% 且夜间关时无 style；任一开启时只生成对应规则。
+      const rules = [];
+      if (fontScale !== 100) {
+        // 只作用于聊天正文，不影响菜单/按钮/输入框/预设面板字号
+        rules.push(`#chat .mes_text{font-size:${fontScale}% !important;line-height:1.6 !important;}`);
+      }
+      if (night) {
+        // 夜间：消息层整体抬到暗罩之上并自带深色底，再配浅字。
+        // 用户主题是浅色背景+深色字，只提亮字色会让浅字压在被罩压灰的
+        // 浅背景上看不见（v1.5.1 真机反馈）；气泡底可能在 .mes 或
+        // .mes_block，两处都处理（.mes_block 透明让 .mes 深底透出）。
+        // 酒馆其余界面（顶栏/输入框/QR/背景）仍在罩下被压暗。
+        // 只改基色，内联彩色 span 不受影响；夜间关闭随 style 一并移除、完全还原
+        rules.push(`#chat .mes{position:relative;z-index:10001;background:rgba(16,16,19,0.94) !important;border-color:rgba(255,255,255,0.08) !important;}`);
+        rules.push(`#chat .mes_block{background:transparent !important;}`);
+        rules.push(`#chat .mes_text,#chat .name_text,#chat .mes_reasoning{color:#e9e4da !important;}`);
+        rules.push(`#chat .mes_text q{color:#d8b4c8 !important;}`);
+        rules.push(`#chat .mes .avatar img{filter:brightness(0.82);}`);
+      }
+      let styleEl = doc.getElementById(READING_FONT_STYLE_ID);
+      if (rules.length) {
+        if (!styleEl) {
+          styleEl = doc.createElement("style");
+          styleEl.id = READING_FONT_STYLE_ID;
+          doc.head.appendChild(styleEl);
+        }
+        styleEl.textContent = rules.join("\n");
+      } else if (styleEl) {
+        styleEl.remove();
+      }
+    }
+
+    function openBeautifyPanel() {
+      if (!uiStateLoaded) loadUiState();
+      const p$ = parent$();
+      const pDoc = parentWin().document;
+      const b = normalizeBeautify(uiState.beautify);
+      uiState.beautify = b;
+
+      let $overlay = p$(`#${BEAUTIFY_OVERLAY_ID}`);
+      if (!$overlay.length) {
+        $overlay = p$(`<div id="${BEAUTIFY_OVERLAY_ID}"></div>`);
+        pDoc.body.appendChild($overlay[0]);
+      }
+      // 面板结构/样式照抄区间面板（真机正常），只换内容
+      $overlay
+        .html(`
+          <div class="qp-beautify-content" style="
+            background: var(--SmartThemeBlurTintColor);
+            border: 1px solid var(--SmartThemeBorderColor);
+            border-radius: 12px;
+            width: 320px;
+            max-width: 90vw;
+            padding: 20px;
+            color: var(--SmartThemeBodyColor);
+            backdrop-filter: blur(var(--SmartThemeBlurStrength));
+            box-sizing: border-box;
+          ">
+            <h5 style="margin:0 0 15px; text-align:center; font-weight:500;">
+              <i class="fa-solid fa-wand-magic-sparkles"></i> 美化
+            </h5>
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+              <span><i class="fa-solid fa-moon"></i> 夜间调暗</span>
+              <input type="checkbox" class="pt-quick-toggle qp-beautify-night" ${b.night ? "checked" : ""}>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:16px;">
+              <span style="font-size:0.85em; opacity:0.8;">暗度</span>
+              <input type="range" class="qp-beautify-dim" min="10" max="85" step="1" value="${b.dim}" style="flex:1;">
+              <span class="qp-beautify-dim-val" style="min-width:38px; text-align:right;">${b.dim}%</span>
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+              <span><i class="fa-solid fa-font"></i> 阅读字号</span>
+              <span style="display:flex; align-items:center; gap:8px;">
+                <button type="button" class="qp-beautify-font-minus" style="width:32px; height:32px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">−</button>
+                <span class="qp-beautify-font-val" style="min-width:44px; text-align:center;">${b.fontScale}%</span>
+                <button type="button" class="qp-beautify-font-plus" style="width:32px; height:32px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">＋</button>
+              </span>
+            </div>
+            <div class="qp-beautify-preview" style="border:1px solid var(--SmartThemeBorderColor); border-radius:8px; padding:10px 12px; margin-bottom:16px; line-height:1.6; font-size:${15 * b.fontScale / 100}px;">预览：夜色漫过窗棂，她把书翻到最后一页。</div>
+            <div style="display:flex; gap:10px;">
+              <button type="button" class="qp-beautify-reset" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor);">恢复默认</button>
+              <button type="button" class="qp-beautify-close" style="flex:1; padding:10px; border-radius:8px; border:none; background:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)); color:var(--SmartThemeBodyColor);">关闭</button>
+            </div>
+          </div>
+        `)
+        .css("display", "flex")
+        .css("position", "fixed")
+        .css("top", "0")
+        .css("left", "0")
+        .css("width", "100%")
+        .css("height", "100vh")
+        .css("background", "rgba(0,0,0,0.35)")
+        .css("z-index", "10001")
+        .css("align-items", "center")
+        .css("justify-content", "center");
+
+      const syncPanel = () => {
+        const cur = uiState.beautify;
+        $overlay.find(".qp-beautify-night").prop("checked", cur.night);
+        $overlay.find(".qp-beautify-dim").val(cur.dim);
+        $overlay.find(".qp-beautify-dim-val").text(`${cur.dim}%`);
+        $overlay.find(".qp-beautify-font-val").text(`${cur.fontScale}%`);
+        $overlay.find(".qp-beautify-preview").css("font-size", `${15 * cur.fontScale / 100}px`);
+      };
+      const update = (patch) => {
+        uiState.beautify = normalizeBeautify({ ...uiState.beautify, ...patch });
+        applyBeautify();
+        syncPanel();
+        saveSettings();
+      };
+
+      // 每次打开重建 innerHTML，旧控件随之销毁；overlay 本体监听先 off 再 on，不叠加
+      $overlay.off("click.beautify").on("click.beautify", function (e) {
+        if (e.target === this) $overlay.hide();
+      });
+      $overlay.find(".qp-beautify-close").on("click", () => $overlay.hide());
+      $overlay.find(".qp-beautify-night").on("change", function () {
+        update({ night: this.checked });
+      });
+      $overlay.find(".qp-beautify-dim").on("input", function () {
+        update({ dim: Number(this.value), night: true });
+      });
+      $overlay.find(".qp-beautify-font-minus").on("click", () => {
+        update({ fontScale: uiState.beautify.fontScale - 10 });
+      });
+      $overlay.find(".qp-beautify-font-plus").on("click", () => {
+        update({ fontScale: uiState.beautify.fontScale + 10 });
+      });
+      $overlay.find(".qp-beautify-reset").on("click", () => {
+        update({ fontScale: 100 });
+      });
     }
 
     async function switchPreset(presetName) {
@@ -1270,7 +1445,12 @@
       };
 
       if (groups.length) {
-        groups.forEach((group, index) => {
+        // 段落式渲染：沿预设原始顺序走一遍，未分组条目在原位置成段展示，
+        // 不再统一堆到底部；分组整块出现在其第一个条目的位置。
+        // 非连续分组（组内条目被未分组条目隔开）时整块在首条目处出现，
+        // 后面的未分组段紧随其后，组内其余条目已在整块里、遍历到时跳过。
+        // data-group-index 仍是排序后 groups 数组的下标，与事件处理一致。
+        const renderGroupBlock = (group, index) => {
           let inner = "";
           (group.items || []).forEach(key => {
             const p = promptMap.get(key);
@@ -1280,7 +1460,7 @@
 
           if (!inner) inner = '<span class="pt-quick-menu-placeholder">空分组（管理模式选中条目后点「移入」）</span>';
 
-          itemsHtml += `
+          return `
             <div class="pt-quick-group" data-preset-name="${escapeHtml(loadedName)}" data-group-index="${index}">
               <div class="pt-quick-group-header ${group.collapsed ? "collapsed" : ""}">
                 <div class="pt-quick-group-title"><span>${escapeHtml(group.name)}</span></div>
@@ -1293,20 +1473,54 @@
               <div class="pt-quick-group-body ${group.collapsed ? "collapsed" : ""}">${inner}</div>
             </div>
           `;
+        };
+
+        const renderUngroupedSegment = (keys) => {
+          let inner = "";
+          keys.forEach(key => {
+            const p = promptMap.get(key);
+            if (!p) return;
+            inner += renderItem(key, p);
+          });
+          if (!inner) return "";
+          return `<div class="pt-quick-divider">未分组${manageMode ? ' <button class="pt-quick-group-assign-btn" data-group-index="-1" type="button">移出分组</button>' : ''}</div>${inner}`;
+        };
+
+        const keyToGroupIndex = new Map();
+        groups.forEach((group, index) => {
+          (group.items || []).forEach(key => {
+            if (!keyToGroupIndex.has(key)) keyToGroupIndex.set(key, index);
+          });
         });
 
         const ungroupedKeys = allKeys.filter(k => !groupedKeySet.has(k));
         lastUngroupedKeys = ungroupedKeys.slice();
-        let ungroupedInner = "";
-        ungroupedKeys.forEach(key => {
-          const p = promptMap.get(key);
-          if (!p) return;
-          ungroupedInner += renderItem(key, p);
-        });
 
-        if (ungroupedInner) {
-          itemsHtml += `<div class="pt-quick-divider">未分组${manageMode ? ' <button class="pt-quick-group-assign-btn" data-group-index="-1" type="button">移出分组</button>' : ''}</div>${ungroupedInner}`;
-        }
+        const emittedGroups = new Set();
+        let pendingUngrouped = [];
+        const flushUngrouped = () => {
+          if (!pendingUngrouped.length) return;
+          itemsHtml += renderUngroupedSegment(pendingUngrouped);
+          pendingUngrouped = [];
+        };
+
+        allKeys.forEach(key => {
+          const groupIndex = keyToGroupIndex.get(key);
+          if (groupIndex === undefined) {
+            pendingUngrouped.push(key);
+            return;
+          }
+          if (emittedGroups.has(groupIndex)) return;
+          flushUngrouped();
+          itemsHtml += renderGroupBlock(groups[groupIndex], groupIndex);
+          emittedGroups.add(groupIndex);
+        });
+        flushUngrouped();
+
+        // 空分组（及条目不在当前列表的分组）没有原始位置，统一放最后
+        groups.forEach((group, index) => {
+          if (!emittedGroups.has(index)) itemsHtml += renderGroupBlock(group, index);
+        });
       } else {
         lastUngroupedKeys = allKeys.slice();
         allPrompts.forEach(prompt => {
@@ -1762,6 +1976,7 @@
 
       loadLegacySettings();
       loadUiState();
+      applyBeautify();
       // 迁移放后台，不阻塞轮盘/面板初始化
       setTimeout(() => { migrateLegacySettings(); }, 1200);
 
@@ -1900,6 +2115,7 @@
       escapeHtml,
       settings: () => uiState,
       saveSettings,
+      openBeautifyPanel,
     };
   })();
 
@@ -3208,7 +3424,7 @@
 
     const BUTTONS_CONFIG = [
       { id: "showMessageRange", angle: 0, icon: "fa-eye" },
-      { id: "toggleFullscreen", angle: 45, icon: "fa-expand" },
+      { id: "openBeautify", angle: 45, icon: "fa-wand-magic-sparkles" },
       { id: "scrollToTop", angle: 90, icon: "fa-arrow-up" },
       { id: "deleteMessage", angle: 135, icon: "fa-trash-can" },
       { id: "editOrConfirm", angle: 180, icon: "fa-pencil" },
@@ -3265,13 +3481,6 @@
       $container.appendTo(p$("body", pDoc));
     }
 
-    function toggleFullscreen() {
-      const doc = parentWin().document;
-      const el = doc.documentElement;
-      const isFs = doc.fullscreenElement || doc.webkitFullscreenElement;
-      if (isFs) (doc.exitFullscreen || doc.webkitExitFullscreen).call(doc);
-      else (el.requestFullscreen || el.webkitRequestFullscreen).call(el, { navigationUI: "hide" });
-    }
 
     function findTopMessage($s) {
       let t = null;
@@ -3731,8 +3940,8 @@
               case "showMessageRange":
                 MessageRange.openRangeDialog();
                 break;
-              case "toggleFullscreen":
-                toggleFullscreen();
+              case "openBeautify":
+                PresetTagger.openBeautifyPanel();
                 break;
               case "openPresetQuickMenu":
                 PresetTagger.openQuickMenu();
