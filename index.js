@@ -76,7 +76,7 @@
     ];
 
     let isInitialized = false;
-    let uiState = { fontSizeLevel: 0, quickMenuState: {}, groupCollapseState: {}, beautify: { night: false, dim: 35, fontScale: 100 } };
+    let uiState = { fontSizeLevel: 0, quickMenuState: {}, groupCollapseState: {}, beautify: { mode: "bg", preset: "night", bgOn: false, brightness: 45, blur: 0, bubble: 55, night: false, dim: 35, fontScale: 100 } };
     let legacySettings = null; // 旧 extensionSettings.presetTagger，迁移后置 null
     const groupsCache = new Map(); // presetName -> groups[]
     const persistTimers = new Map();
@@ -603,12 +603,27 @@
     // 旧代码里 saveSettings() 的调用点大多是 UI 状态变更，统一走 localStorage 节流保存
     function saveSettings() { saveUiState(); }
 
-    // 美化设置校验：非法值回默认，范围钳制（暗度 10-85、阅读字号 90-160 每档 10）
+    // 美化设置校验：非法值回默认，范围钳制。
+    // v1.6.0 双模式：mode "bg"=背景调节（借鉴角色映幕思路：背景亮度/模糊+气泡浓度+昼夜字色），
+    // mode "dim"=强力调暗（v1.5.2 整屏黑罩原样保留，兜底自带背景的主题）。
+    // 旧存档 {night,dim,fontScale} 无 mode：迁移为强力模式，night/dim 原值保留，现有体验不变；
+    // 全新用户无 beautify 存档：默认背景调节且未开启，不擅自改变主题外观。
     function normalizeBeautify(raw) {
       const b = (raw && typeof raw === "object") ? raw : {};
       const dim = Number(b.dim);
       const fontScale = Number(b.fontScale);
+      const brightness = Number(b.brightness);
+      const blur = Number(b.blur);
+      const bubble = Number(b.bubble);
+      const hasMode = b.mode === "bg" || b.mode === "dim";
+      const isLegacy = !hasMode && ("night" in b || "dim" in b);
       return {
+        mode: hasMode ? b.mode : (isLegacy ? "dim" : "bg"),
+        preset: b.preset === "day" ? "day" : "night",
+        bgOn: b.bgOn === true,
+        brightness: Number.isFinite(brightness) ? clamp(Math.round(brightness), 30, 130) : 45,
+        blur: Number.isFinite(blur) ? clamp(Math.round(blur), 0, 12) : 0,
+        bubble: Number.isFinite(bubble) ? clamp(Math.round(bubble), 0, 90) : 55,
         night: b.night === true,
         dim: Number.isFinite(dim) ? clamp(Math.round(dim), 10, 85) : 35,
         fontScale: Number.isFinite(fontScale) ? clamp(Math.round(fontScale / 10) * 10, 90, 160) : 100,
@@ -719,17 +734,21 @@
       saveSettings();
     }
 
-    // ========== 美化：夜间调暗 + 阅读字号 ==========
-    // 运行时零常驻开销：夜间只挂一层静态半透明黑 overlay（不挡触摸），
-    // 阅读字号只注入一条 CSS 规则；不用反色滤镜、不改主题变量
-    // （用户主题有 CSS 写死颜色），无定时器/轮询/观察器。
+    // ========== 美化：双模式（背景调节 / 强力调暗）+ 阅读字号 ==========
+    // 背景调节借鉴「角色映幕」主题思路：只调背景层亮度/模糊 + 气泡底色浓度，
+    // 正文颜色随昼夜预设，保证任何浓度下字可见；不用 backdrop-filter
+    // （滚动时实时计算太贵），filter 只作用于静态背景 #bg1。
+    // 强力调暗为 v1.5.2 原行为：整屏静态黑罩 + 消息层抬升深底浅字，
+    // 兜底自带背景、背景滑杆无反应的主题。两模式都无定时器/轮询/观察器。
     function applyBeautify() {
       uiState.beautify = normalizeBeautify(uiState.beautify);
-      const { night, dim, fontScale } = uiState.beautify;
+      const { mode, preset, bgOn, brightness, blur, bubble, night, dim, fontScale } = uiState.beautify;
       const doc = parentWin().document;
+      const dimActive = mode === "dim" && night;
+      const bgActive = mode === "bg" && bgOn;
 
       let dimEl = doc.getElementById(NIGHT_DIM_ID);
-      if (night) {
+      if (dimActive) {
         if (!dimEl) {
           dimEl = doc.createElement("div");
           dimEl.id = NIGHT_DIM_ID;
@@ -742,25 +761,48 @@
         dimEl.remove();
       }
 
-      // 字号规则与夜间正文提亮合并在同一个 style 元素管理，不叠加多个 style：
-      // 字号 100% 且夜间关时无 style；任一开启时只生成对应规则。
+      // 全部规则合并在同一个 style 元素管理，不叠加多个 style：
+      // 无任何生效项时移除 style，模式切换/关闭不残留。
       const rules = [];
       if (fontScale !== 100) {
         // 只作用于聊天正文，不影响菜单/按钮/输入框/预设面板字号
         rules.push(`#chat .mes_text{font-size:${fontScale}% !important;line-height:1.6 !important;}`);
       }
-      if (night) {
-        // 夜间：消息层整体抬到暗罩之上并自带深色底，再配浅字。
+      if (dimActive) {
+        // 强力调暗（v1.5.2 原样）：消息层整体抬到暗罩之上并自带深色底，再配浅字。
         // 用户主题是浅色背景+深色字，只提亮字色会让浅字压在被罩压灰的
         // 浅背景上看不见（v1.5.1 真机反馈）；气泡底可能在 .mes 或
         // .mes_block，两处都处理（.mes_block 透明让 .mes 深底透出）。
         // 酒馆其余界面（顶栏/输入框/QR/背景）仍在罩下被压暗。
-        // 只改基色，内联彩色 span 不受影响；夜间关闭随 style 一并移除、完全还原
+        // 只改基色，内联彩色 span 不受影响；关闭随 style 一并移除、完全还原
         rules.push(`#chat .mes{position:relative;z-index:10001;background:rgba(16,16,19,0.94) !important;border-color:rgba(255,255,255,0.08) !important;}`);
         rules.push(`#chat .mes_block{background:transparent !important;}`);
         rules.push(`#chat .mes_text,#chat .name_text,#chat .mes_reasoning{color:#e9e4da !important;}`);
         rules.push(`#chat .mes_text q{color:#d8b4c8 !important;}`);
         rules.push(`#chat .mes .avatar img{filter:brightness(0.82);}`);
+      }
+      if (bgActive) {
+        // 背景层：酒馆标准背景元素 #bg1。自带背景的主题或 TT 差异下
+        // #bg1 可能不存在/不承载背景图，此时规则静默无命中，气泡与字色仍生效，
+        // 面板里有小字提示切强力调暗。亮度 30-130：夜间压暗、日间提亮；
+        // 模糊 0-12px 只糊背景图，不糊文字。
+        if (blur > 0 || brightness !== 100) {
+          rules.push(`#bg1{filter:blur(${blur}px) brightness(${brightness}%) !important;}`);
+        }
+        // 气泡层：底色浓度 0-90%，昼夜预设决定气泡色与字色配对，
+        // 浓度低时靠背景亮度配合（预览行实时可见）。不抬层级、不盖罩，
+        // 顶栏/输入框/QR 保持主题原样。
+        const day = preset === "day";
+        const bubbleBg = day ? `rgba(255,255,255,${bubble / 100})` : `rgba(16,16,19,${bubble / 100})`;
+        const textColor = day ? "#26262b" : "#e9e4da";
+        const quoteColor = day ? "#7a2e4d" : "#d8b4c8";
+        const metaColor = day ? "#4a4a52" : "#b8b2a6";
+        rules.push(`#chat .mes{background:${bubbleBg} !important;border-color:${day ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.08)"} !important;}`);
+        rules.push(`#chat .mes_block{background:transparent !important;}`);
+        rules.push(`#chat .mes_text,#chat .mes_reasoning{color:${textColor} !important;}`);
+        rules.push(`#chat .name_text,#chat .timestamp{color:${metaColor} !important;}`);
+        rules.push(`#chat .mes_text q{color:${quoteColor} !important;}`);
+        if (!day) rules.push(`#chat .mes .avatar img{filter:brightness(0.82);}`);
       }
       let styleEl = doc.getElementById(READING_FONT_STYLE_ID);
       if (rules.length) {
@@ -787,15 +829,24 @@
         $overlay = p$(`<div id="${BEAUTIFY_OVERLAY_ID}"></div>`);
         pDoc.body.appendChild($overlay[0]);
       }
-      // 面板结构/样式照抄区间面板（真机正常），只换内容
+      const segBtn = (cls, label) => `<button type="button" class="${cls}" style="flex:1; padding:8px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:transparent; color:var(--SmartThemeBodyColor);">${label}</button>`;
+      const sliderRow = (label, cls, min, max, val, unit) => `
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
+              <span style="font-size:0.85em; opacity:0.8; min-width:52px;">${label}</span>
+              <input type="range" class="${cls}" min="${min}" max="${max}" step="1" value="${val}" style="flex:1; accent-color:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd));">
+              <span class="${cls}-val" style="min-width:42px; text-align:right;">${val}${unit}</span>
+            </div>`;
+      // 面板结构/样式照抄区间面板（真机正常），只换内容；控件按模式显隐
       $overlay
         .html(`
           <div class="qp-beautify-content" style="
-            background: var(--SmartThemeBlurTintColor);
-            border: 1px solid var(--SmartThemeBorderColor);
+            background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #202025) 92%, transparent);
+            border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
             border-radius: 12px;
             width: 320px;
             max-width: 90vw;
+            max-height: 90vh;
+            overflow-y: auto;
             padding: 20px;
             color: var(--SmartThemeBodyColor);
             backdrop-filter: blur(var(--SmartThemeBlurStrength));
@@ -804,27 +855,43 @@
             <h5 style="margin:0 0 15px; text-align:center; font-weight:500;">
               <i class="fa-solid fa-wand-magic-sparkles"></i> 美化
             </h5>
-            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
-              <span><i class="fa-solid fa-moon"></i> 夜间调暗</span>
-              <input type="checkbox" class="pt-quick-toggle qp-beautify-night" ${b.night ? "checked" : ""}>
+            <div style="display:flex; gap:8px; margin-bottom:16px;">
+              ${segBtn("qp-beautify-mode-bg", "背景调节")}
+              ${segBtn("qp-beautify-mode-dim", "强力调暗")}
             </div>
-            <div style="display:flex; align-items:center; gap:10px; margin-bottom:16px;">
-              <span style="font-size:0.85em; opacity:0.8;">暗度</span>
-              <input type="range" class="qp-beautify-dim" min="10" max="85" step="1" value="${b.dim}" style="flex:1;">
-              <span class="qp-beautify-dim-val" style="min-width:38px; text-align:right;">${b.dim}%</span>
+            <div class="qp-beautify-bg-section">
+              <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+                <span><i class="fa-solid fa-image"></i> 背景调节</span>
+                <input type="checkbox" class="pt-quick-toggle qp-beautify-bgon" ${b.bgOn ? "checked" : ""}>
+              </div>
+              <div style="display:flex; gap:8px; margin-bottom:14px;">
+                ${segBtn("qp-beautify-preset-day", "☀ 日间")}
+                ${segBtn("qp-beautify-preset-night", "☾ 夜间")}
+              </div>
+              ${sliderRow("背景亮度", "qp-beautify-brightness", 30, 130, b.brightness, "%")}
+              ${sliderRow("背景模糊", "qp-beautify-blur", 0, 12, b.blur, "px")}
+              ${sliderRow("气泡浓度", "qp-beautify-bubble", 0, 90, b.bubble, "%")}
+              <div style="font-size:0.78em; opacity:0.65; margin-bottom:14px;">背景滑杆无反应时（自带背景的主题），切「强力调暗」。</div>
+            </div>
+            <div class="qp-beautify-dim-section">
+              <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+                <span><i class="fa-solid fa-moon"></i> 夜间调暗</span>
+                <input type="checkbox" class="pt-quick-toggle qp-beautify-night" ${b.night ? "checked" : ""}>
+              </div>
+              ${sliderRow("暗度", "qp-beautify-dim", 10, 85, b.dim, "%")}
             </div>
             <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
               <span><i class="fa-solid fa-font"></i> 阅读字号</span>
               <span style="display:flex; align-items:center; gap:8px;">
-                <button type="button" class="qp-beautify-font-minus" style="width:32px; height:32px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">−</button>
+                <button type="button" class="qp-beautify-font-minus" style="width:32px; height:32px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">−</button>
                 <span class="qp-beautify-font-val" style="min-width:44px; text-align:center;">${b.fontScale}%</span>
-                <button type="button" class="qp-beautify-font-plus" style="width:32px; height:32px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">＋</button>
+                <button type="button" class="qp-beautify-font-plus" style="width:32px; height:32px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor); font-size:16px;">＋</button>
               </span>
             </div>
-            <div class="qp-beautify-preview" style="border:1px solid var(--SmartThemeBorderColor); border-radius:8px; padding:10px 12px; margin-bottom:16px; line-height:1.6; font-size:${15 * b.fontScale / 100}px;">预览：夜色漫过窗棂，她把书翻到最后一页。</div>
+            <div class="qp-beautify-preview" style="border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); border-radius:8px; padding:10px 12px; margin-bottom:16px; line-height:1.6; font-size:${15 * b.fontScale / 100}px;">预览：夜色漫过窗棂，她把书翻到最后一页。</div>
             <div style="display:flex; gap:10px;">
-              <button type="button" class="qp-beautify-reset" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor);">恢复默认</button>
-              <button type="button" class="qp-beautify-close" style="flex:1; padding:10px; border-radius:8px; border:none; background:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)); color:var(--SmartThemeBodyColor);">关闭</button>
+              <button type="button" class="qp-beautify-reset" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor);">恢复默认</button>
+              <button type="button" class="qp-beautify-close" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 38%, transparent); color:var(--SmartThemeBodyColor);">关闭</button>
             </div>
           </div>
         `)
@@ -839,13 +906,47 @@
         .css("align-items", "center")
         .css("justify-content", "center");
 
+      const markSeg = (cls, active) => {
+        $overlay.find(cls).css({
+          background: active ? "color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 25%, transparent)" : "transparent",
+          "border-color": active ? "color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent)" : "color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent)",
+          "font-weight": active ? "600" : "400",
+        });
+      };
       const syncPanel = () => {
         const cur = uiState.beautify;
+        const isBg = cur.mode === "bg";
+        markSeg(".qp-beautify-mode-bg", isBg);
+        markSeg(".qp-beautify-mode-dim", !isBg);
+        $overlay.find(".qp-beautify-bg-section").toggle(isBg);
+        $overlay.find(".qp-beautify-dim-section").toggle(!isBg);
+        $overlay.find(".qp-beautify-bgon").prop("checked", cur.bgOn);
+        markSeg(".qp-beautify-preset-day", cur.preset === "day");
+        markSeg(".qp-beautify-preset-night", cur.preset === "night");
+        $overlay.find(".qp-beautify-brightness").val(cur.brightness);
+        $overlay.find(".qp-beautify-brightness-val").text(`${cur.brightness}%`);
+        $overlay.find(".qp-beautify-blur").val(cur.blur);
+        $overlay.find(".qp-beautify-blur-val").text(`${cur.blur}px`);
+        $overlay.find(".qp-beautify-bubble").val(cur.bubble);
+        $overlay.find(".qp-beautify-bubble-val").text(`${cur.bubble}%`);
         $overlay.find(".qp-beautify-night").prop("checked", cur.night);
         $overlay.find(".qp-beautify-dim").val(cur.dim);
         $overlay.find(".qp-beautify-dim-val").text(`${cur.dim}%`);
         $overlay.find(".qp-beautify-font-val").text(`${cur.fontScale}%`);
-        $overlay.find(".qp-beautify-preview").css("font-size", `${15 * cur.fontScale / 100}px`);
+        // 预览行实时反映当前模式的气泡底/字色配对，浓度低时先在这里看清不清楚
+        const $prev = $overlay.find(".qp-beautify-preview");
+        $prev.css("font-size", `${15 * cur.fontScale / 100}px`);
+        if (isBg && cur.bgOn) {
+          const day = cur.preset === "day";
+          $prev.css({
+            background: day ? `rgba(255,255,255,${cur.bubble / 100})` : `rgba(16,16,19,${cur.bubble / 100})`,
+            color: day ? "#26262b" : "#e9e4da",
+          });
+        } else if (!isBg && cur.night) {
+          $prev.css({ background: "rgba(16,16,19,0.94)", color: "#e9e4da" });
+        } else {
+          $prev.css({ background: "transparent", color: "var(--SmartThemeBodyColor)" });
+        }
       };
       const update = (patch) => {
         uiState.beautify = normalizeBeautify({ ...uiState.beautify, ...patch });
@@ -859,6 +960,27 @@
         if (e.target === this) $overlay.hide();
       });
       $overlay.find(".qp-beautify-close").on("click", () => $overlay.hide());
+      $overlay.find(".qp-beautify-mode-bg").on("click", () => update({ mode: "bg" }));
+      $overlay.find(".qp-beautify-mode-dim").on("click", () => update({ mode: "dim" }));
+      $overlay.find(".qp-beautify-bgon").on("change", function () {
+        update({ bgOn: this.checked });
+      });
+      // 昼夜预设一键套值并开启背景调节，之后滑杆仍可微调；模糊不随预设变
+      $overlay.find(".qp-beautify-preset-day").on("click", () => {
+        update({ preset: "day", bgOn: true, brightness: 110, bubble: 65 });
+      });
+      $overlay.find(".qp-beautify-preset-night").on("click", () => {
+        update({ preset: "night", bgOn: true, brightness: 45, bubble: 55 });
+      });
+      $overlay.find(".qp-beautify-brightness").on("input", function () {
+        update({ brightness: Number(this.value), bgOn: true });
+      });
+      $overlay.find(".qp-beautify-blur").on("input", function () {
+        update({ blur: Number(this.value), bgOn: true });
+      });
+      $overlay.find(".qp-beautify-bubble").on("input", function () {
+        update({ bubble: Number(this.value), bgOn: true });
+      });
       $overlay.find(".qp-beautify-night").on("change", function () {
         update({ night: this.checked });
       });
@@ -871,9 +993,12 @@
       $overlay.find(".qp-beautify-font-plus").on("click", () => {
         update({ fontScale: uiState.beautify.fontScale + 10 });
       });
+      // 恢复默认：背景调节 + 夜间预设值 + 字号 100，并直接开启让效果可见；
+      // 强力调暗的 night/dim 一并回旧默认（关/35%）
       $overlay.find(".qp-beautify-reset").on("click", () => {
-        update({ fontScale: 100 });
+        update({ mode: "bg", preset: "night", bgOn: true, brightness: 45, blur: 0, bubble: 55, night: false, dim: 35, fontScale: 100 });
       });
+      syncPanel();
     }
 
     async function switchPreset(presetName) {
@@ -1991,22 +2116,26 @@
   --pt-border-color: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 15%, transparent);
   --pt-item-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 5%, transparent);
   --pt-item-hover-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 10%, transparent);
-  --pt-item-selected-bg: color-mix(in srgb, var(--SmartThemeHyperLinkColor, #4a69bd) 25%, transparent);
+  --pt-item-selected-bg: color-mix(in srgb, var(--pt-accent) 25%, transparent);
   --pt-accent: var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd));
   --pt-header-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 8%, transparent);
+  --pt-accent-wash: color-mix(in srgb, var(--pt-accent) 14%, transparent);
+  --pt-accent-wash-strong: color-mix(in srgb, var(--pt-accent) 25%, transparent);
+  --pt-accent-wash-stronger: color-mix(in srgb, var(--pt-accent) 38%, transparent);
+  --pt-accent-border: color-mix(in srgb, var(--pt-accent) 55%, transparent);
 }
 .preset-tagger-quick-overlay, .pt-overlay { display:none; position:fixed; top:0; left:0; width:100%; height:100vh; background:rgba(0,0,0,0.5); z-index:10001; align-items:center; justify-content:center; }
 #preset-tagger-quick-menu { background:var(--pt-bg); backdrop-filter:blur(16px); border:1px solid var(--pt-border-color); border-radius:12px; z-index:10002; width:360px; max-width:85vw; max-height:80vh; display:flex; flex-direction:column; color:var(--pt-text-color); font-size:14px; }
 .pt-quick-topbar { flex-shrink:0; padding:8px 10px; border-bottom:1px solid var(--pt-border-color); display:flex; align-items:center; gap:6px; position:relative; }
 .pt-quick-preset-btn { flex:1; display:flex; align-items:center; gap:6px; padding:6px 8px; border-radius:8px; border:1px solid var(--pt-border-color); background:var(--pt-header-bg); color:var(--pt-text-color); cursor:pointer; min-width:0; }
-.pt-quick-preset-btn:hover { background:var(--pt-item-hover-bg); border-color:var(--pt-accent); }
+.pt-quick-preset-btn:hover { background:var(--pt-item-hover-bg); border-color:var(--pt-accent-border); }
 .pt-quick-preset-name { flex:1; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pt-quick-preset-arrow { color:var(--pt-text-color-light); transition:transform 0.2s; flex-shrink:0; }
 .pt-quick-preset-dropdown { max-height:40vh; overflow-y:auto; border:1px solid var(--pt-border-color); border-radius:8px; background:var(--pt-bg); backdrop-filter:blur(16px); position:absolute; top:100%; left:0; right:0; z-index:10; margin-top:2px; }
 .pt-quick-preset-dropdown-item { padding:10px 12px; cursor:pointer; border-bottom:1px solid var(--pt-border-color); transition:background 0.15s; }
 .pt-quick-preset-dropdown-item:hover { background:var(--pt-item-hover-bg); }
 .pt-quick-preset-dropdown-item:last-child { border-bottom:none; }
-.pt-quick-preset-dropdown-item.pt-current { background:var(--pt-item-selected-bg); font-weight:600; border-left:3px solid var(--pt-accent); }
+.pt-quick-preset-dropdown-item.pt-current { background:var(--pt-item-selected-bg); font-weight:600; border-left:3px solid var(--pt-accent-border); }
 .pt-quick-topbar-tools { display:flex; gap:4px; flex-shrink:0; }
 .pt-quick-manage-hint { flex-shrink:0; padding:6px 10px; min-height:34px; box-sizing:border-box; background:color-mix(in srgb, var(--pt-accent) 22%, var(--pt-bg)); color:var(--pt-text-color); border-bottom:1px solid var(--pt-border-color); font-size:0.85em; display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .pt-quick-manage-btns { display:flex; gap:6px; flex-shrink:0; }
@@ -2015,7 +2144,7 @@
 .pt-quick-batch-row { justify-content:flex-start; }
 .pt-quick-batch-btn { flex:1 1 0; min-width:0; padding:5px 6px; border:1px solid var(--pt-border-color); border-radius:6px; background:var(--pt-header-bg); color:var(--pt-text-color); cursor:pointer; font-size:0.82em; white-space:nowrap; }
 .pt-quick-batch-btn:hover { background:var(--pt-item-hover-bg); }
-.pt-quick-batch-btn.active { background:var(--pt-accent); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent); }
+.pt-quick-batch-btn.active { background:var(--pt-accent-wash-strong); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent-border); }
 .pt-quick-manage-cancel { padding:2px 10px; border:1px solid var(--pt-border-color); border-radius:4px; background:transparent; color:var(--pt-text-color); cursor:pointer; font-size:0.8em; }
 .pt-quick-manage-cancel:disabled { opacity:0.35; cursor:default; }
 .pt-quick-manage-cancel:hover:not(:disabled) { background:var(--pt-item-hover-bg); }
@@ -2028,12 +2157,12 @@
 .pt-quick-group-title { display:flex; align-items:center; flex-grow:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pt-quick-group-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
 .pt-quick-group-toggle-all-btn { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:4px; border:1px solid var(--pt-border-color); background:transparent; cursor:pointer; transition:all 0.15s; }
-.pt-quick-group-toggle-all-btn:hover { border-color:var(--pt-accent); background:var(--pt-item-hover-bg); }
+.pt-quick-group-toggle-all-btn:hover { border-color:var(--pt-accent-border); background:var(--pt-item-hover-bg); }
 .pt-quick-group-toggle-all-btn .pt-quick-group-toggle-all { font-size:14px; color:var(--pt-text-color-light); }
 .pt-quick-group-toggle-all-btn:hover .pt-quick-group-toggle-all { color:var(--pt-accent); }
-.pt-quick-group-toggle-all-btn.pt-all-checked { background:var(--pt-accent); border-color:var(--pt-accent); }
+.pt-quick-group-toggle-all-btn.pt-all-checked { background:var(--pt-accent-wash-strong); border-color:var(--pt-accent-border); }
 .pt-quick-group-toggle-all-btn.pt-all-checked .pt-quick-group-toggle-all { color:var(--SmartThemeBodyColor); }
-.pt-quick-group-toggle-all-btn.pt-partial-checked { background:color-mix(in srgb, var(--pt-accent) 30%, transparent); border-color:var(--pt-accent); }
+.pt-quick-group-toggle-all-btn.pt-partial-checked { background:color-mix(in srgb, var(--pt-accent) 30%, transparent); border-color:var(--pt-accent-border); }
 .pt-quick-group-toggle-all-btn.pt-partial-checked .pt-quick-group-toggle-all { color:var(--pt-accent); }
 .pt-quick-group-body { padding:8px; }
 .pt-quick-group-body.collapsed { display:none; }
@@ -2043,24 +2172,24 @@
 .pt-quick-item-name { flex-grow:1; cursor:pointer; margin-right:10px; transition:color 0.2s; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .pt-quick-item-name:hover { color:var(--pt-accent); }
 .pt-quick-group-icon-btn { width:26px; height:26px; flex-shrink:0; border:1px solid var(--pt-border-color); border-radius:4px; background:transparent; color:var(--pt-text-color-light); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; font-size:12px; padding:0; }
-.pt-quick-group-icon-btn:hover { color:var(--pt-accent); border-color:var(--pt-accent); }
-.pt-quick-group-delete-btn:hover { color:var(--SmartThemeEmColor, var(--pt-accent)); border-color:var(--SmartThemeEmColor, var(--pt-accent)); }
-.pt-quick-group-assign-btn { padding:2px 10px; border:1px solid var(--pt-accent); border-radius:4px; background:transparent; color:var(--pt-accent); cursor:pointer; font-size:0.8em; }
+.pt-quick-group-icon-btn:hover { color:var(--pt-accent); border-color:var(--pt-accent-border); }
+.pt-quick-group-delete-btn:hover { color:var(--SmartThemeEmColor, var(--pt-accent)); border-color:color-mix(in srgb, var(--SmartThemeEmColor, var(--pt-accent)) 55%, transparent); }
+.pt-quick-group-assign-btn { padding:2px 10px; border:1px solid var(--pt-accent-border); border-radius:4px; background:transparent; color:var(--pt-accent); cursor:pointer; font-size:0.8em; }
 .pt-quick-divider { font-size:0.85em; color:var(--pt-text-color-light); margin:12px 0 8px; font-weight:600; text-transform:uppercase; letter-spacing:1px; }
 .pt-quick-menu-placeholder { color:var(--pt-text-color-light); text-align:center; padding:20px; display:block; }
-.pt-quick-item-manage-selected { background:color-mix(in srgb, var(--SmartThemeBodyColor, #fff) 20%, transparent) !important; color:var(--pt-text-color); }
+.pt-quick-item-manage-selected { background:var(--pt-accent-wash-strong) !important; color:var(--pt-text-color); }
 .pt-quick-item-manage-selected .pt-quick-item-name { color:var(--pt-text-color); font-weight:600; }
 .pt-quick-item-manage-selected .pt-builtin-badge { color:var(--pt-text-color-light); }
 .pt-quick-copy-btn, .pt-quick-delete-btn, .pt-quick-select-btn { background:none; border:1px solid var(--pt-border-color); color:var(--pt-text-color-light); width:26px; height:26px; border-radius:4px; cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:12px; margin-left:4px; transition:all 0.15s; flex-shrink:0; }
 .pt-quick-copy-btn:hover { color:var(--pt-accent); border-color:var(--pt-accent); }
-.pt-quick-delete-btn:hover { color:var(--SmartThemeEmColor, var(--pt-accent)); border-color:var(--SmartThemeEmColor, var(--pt-accent)); }
-.pt-quick-select-btn.active { background:var(--pt-accent); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent); }
+.pt-quick-delete-btn:hover { color:var(--SmartThemeEmColor, var(--pt-accent)); border-color:color-mix(in srgb, var(--SmartThemeEmColor, var(--pt-accent)) 55%, transparent); }
+.pt-quick-select-btn.active { background:var(--pt-accent-wash-strong); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent-border); }
 .pt-action-btn { min-width:28px; height:28px; border-radius:4px; border:1px solid var(--pt-border-color); background:transparent; color:var(--pt-text-color-light); cursor:pointer; display:flex; align-items:center; justify-content:center; transition:all 0.2s ease; font-size:13px; padding:0 6px; }
-.pt-action-btn:hover { background:var(--pt-item-hover-bg); border-color:var(--pt-accent); color:var(--pt-accent); }
-.pt-action-btn.active { background:var(--pt-accent); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent); }
+.pt-action-btn:hover { background:var(--pt-item-hover-bg); border-color:var(--pt-accent-border); color:var(--pt-accent); }
+.pt-action-btn.active { background:var(--pt-accent-wash-strong); color:var(--SmartThemeBodyColor); border-color:var(--pt-accent-border); }
 .pt-builtin-badge { color:var(--pt-text-color-light); font-size:11px; margin-right:6px; flex-shrink:0; }
 .pt-quick-toggle { width:36px; height:20px; appearance:none; -webkit-appearance:none; background:var(--pt-border-color); border-radius:10px; position:relative; cursor:pointer; transition:background 0.2s; flex-shrink:0; }
-.pt-quick-toggle:checked { background:var(--pt-accent); }
+.pt-quick-toggle:checked { background:var(--pt-accent-wash-stronger); }
 .pt-quick-toggle::before { content:''; position:absolute; width:16px; height:16px; border-radius:50%; background:var(--SmartThemeBodyColor); top:2px; left:2px; transition:transform 0.2s; }
 .pt-quick-toggle:checked::before { transform:translateX(16px); }
 #preset-tagger-editor { z-index:10003; }
@@ -2072,11 +2201,11 @@
 .pt-editor-field { margin-bottom:12px; }
 .pt-editor-field label { display:block; font-size:0.85em; color:var(--pt-text-color-light); margin-bottom:4px; }
 .pt-editor-field input, .pt-editor-field textarea { width:100%; padding:8px 10px; border:1px solid var(--pt-border-color); border-radius:6px; background:var(--pt-item-bg); color:var(--pt-text-color); font-size:inherit; box-sizing:border-box; }
-.pt-editor-field input:focus, .pt-editor-field textarea:focus { outline:none; border-color:var(--pt-accent); }
+.pt-editor-field input:focus, .pt-editor-field textarea:focus { outline:none; border-color:var(--pt-accent-border); }
 .pt-editor-field-content { flex-grow:1; display:flex; flex-direction:column; }
 .pt-editor-textarea { min-height:200px; resize:vertical; font-family:monospace; line-height:1.5; }
 .pt-editor-footer { padding:12px 16px; border-top:1px solid var(--pt-border-color); display:flex; justify-content:flex-end; }
-.pt-btn-save { padding:8px 24px; background:var(--pt-accent); color:var(--SmartThemeBodyColor); border:none; border-radius:6px; cursor:pointer; font-size:14px; transition:opacity 0.2s; }
+.pt-btn-save { padding:8px 24px; background:var(--pt-accent-wash-stronger); color:var(--SmartThemeBodyColor); border:1px solid var(--pt-accent-border); border-radius:6px; cursor:pointer; font-size:14px; transition:opacity 0.2s; }
 .pt-btn-save:hover { opacity:0.85; }
 </style>`;
 
@@ -2209,9 +2338,9 @@
         <div class="msg-hidden-result" style="
           margin-top:10px;
           padding:10px 12px;
-          border:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.15));
+          border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
           border-radius:8px;
-          background: var(--SmartThemeBlurTintColor, rgba(255,255,255,0.05));
+          background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #202025) 92%, transparent);
           color: var(--SmartThemeBodyColor, inherit);
           font-size: 0.95em;
           line-height: 1.4;
@@ -2272,8 +2401,8 @@
       $overlay
         .html(`
           <div class="msg-range-content" style="
-            background: var(--SmartThemeBlurTintColor);
-            border: 1px solid var(--SmartThemeBorderColor);
+            background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #202025) 92%, transparent);
+            border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
             border-radius: 12px;
             width: 320px;
             max-width: 90vw;
@@ -2291,7 +2420,7 @@
               width:100%;
               padding:12px;
               border-radius:8px;
-              border:1px solid var(--SmartThemeBorderColor);
+              border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
               background: color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent);
               color: var(--SmartThemeBodyColor);
               font-size:16px;
@@ -2300,12 +2429,12 @@
               box-sizing:border-box;
             ">
             <div class="msg-range-buttons" style="display:flex; gap:10px;">
-              <button class="msg-range-btn-reset" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor);">恢复默认</button>
-              <button class="msg-range-btn-confirm" type="button" style="flex:1; padding:10px; border-radius:8px; border:none; background:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)); color:var(--SmartThemeBodyColor);">确定</button>
+              <button class="msg-range-btn-reset" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeBodyColor) 6%, transparent); color:var(--SmartThemeBodyColor);">恢复默认</button>
+              <button class="msg-range-btn-confirm" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 38%, transparent); color:var(--SmartThemeBodyColor);">确定</button>
             </div>
             <div class="msg-range-buttons" style="display:flex; gap:10px; margin-top:10px;">
-              <button class="msg-range-btn-bookmarks" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 14%, transparent); color:var(--SmartThemeBodyColor);"><i class="fa-solid fa-bookmark"></i> 收藏书签</button>
-              <button class="msg-range-btn-hidden" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid var(--SmartThemeBorderColor); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 14%, transparent); color:var(--SmartThemeBodyColor);">查看隐藏楼层</button>
+              <button class="msg-range-btn-bookmarks" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 14%, transparent); color:var(--SmartThemeBodyColor);"><i class="fa-solid fa-bookmark"></i> 收藏书签</button>
+              <button class="msg-range-btn-hidden" type="button" style="flex:1; padding:10px; border-radius:8px; border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent); background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 14%, transparent); color:var(--SmartThemeBodyColor);">查看隐藏楼层</button>
             </div>
             <div class="msg-range-info" style="margin-top:12px; font-size:0.85em; opacity:0.8; text-align:center;">
               共 ${ctx.chat.length} 条消息
@@ -2954,7 +3083,7 @@
       return el;
     }
 
-    const BM_BORDER = "1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25))";
+    const BM_BORDER = "1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent)";
 
     // v1.3.7: 列表条目展示酒馆实际渲染效果（收藏时保存的渲染 HTML：
     // 头像小图+名字+渲染正文，主题样式）；老书签无 HTML 时先尝试从
@@ -3188,7 +3317,7 @@
             background: color-mix(in srgb, var(--SmartThemeBlurTintColor, #202025) 92%, transparent);
             backdrop-filter: blur(16px);
             -webkit-backdrop-filter: blur(16px);
-            border: 1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+            border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
             border-radius: 12px;
             width: 560px;
             max-width: 92vw;
@@ -3202,17 +3331,17 @@
             <div style="display:flex;gap:8px;padding:14px;flex-shrink:0;box-sizing:border-box;">
               <input type="text" class="qp-bm-search" placeholder="搜索书签（角色/内容/备注/楼层）" style="
                 flex:1;min-width:0;padding:9px 12px;border-radius:10px;box-sizing:border-box;
-                border:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+                border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
                 background:transparent;color:inherit;">
               <button type="button" class="qp-bm-close" style="
                 padding:9px 14px;border-radius:10px;
-                border:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,.25));
+                border:1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);
                 background:transparent;color:inherit;">关闭</button>
             </div>
             <div class="qp-bm-listwrap" style="position:relative;flex:1 1 auto;min-height:0;display:flex;box-sizing:border-box;">
               <div class="qp-bm-list" style="flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:0 22px 14px 14px;box-sizing:border-box;scrollbar-width:none;"></div>
               <div class="qp-bm-scrolltrack" style="position:absolute;top:2px;right:4px;bottom:8px;width:8px;border-radius:4px;background:rgba(127,127,127,.18);z-index:2;">
-                <div class="qp-bm-scrollthumb" style="position:absolute;left:0;top:0;width:8px;min-height:36px;border-radius:4px;background:var(--SmartThemeQuoteColor,#e0a458);opacity:.85;cursor:pointer;touch-action:none;"></div>
+                <div class="qp-bm-scrollthumb" style="position:absolute;left:0;top:0;width:8px;min-height:36px;border-radius:4px;background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent);opacity:.85;cursor:pointer;touch-action:none;"></div>
               </div>
             </div>
             <div style="flex-shrink:0;padding:8px 14px 12px;font-size:11px;opacity:.55;text-align:center;box-sizing:border-box;">书签只随聊天文件保存（换浏览器/设备打开同一聊天可同步查看）</div>
@@ -3462,10 +3591,10 @@
       p$(`#${STYLE_ID}`, pDoc).remove();
       const styles = `<style id="${STYLE_ID}">
 #${MENU_CONTAINER_ID}{position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999;pointer-events:none;display:none}
-.${BUTTON_CLASS}{position:absolute;width:44px;height:44px;background:color-mix(in srgb, var(--SmartThemeBlurTintColor) 88%, transparent);backdrop-filter:blur(var(--SmartThemeBlurStrength, 8px));color:var(--SmartThemeBodyColor);border:1.5px solid var(--SmartThemeBorderColor);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px;pointer-events:auto;transition:transform .15s cubic-bezier(.25,.1,.25,1),background .15s,border-color .15s;transform:translate(-50%,-50%);box-shadow:0 4px 15px rgba(0,0,0,0.35)}
-.${BUTTON_CLASS}.${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor)) 45%, var(--SmartThemeBlurTintColor));border-color:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor));color:var(--SmartThemeBodyColor)}
-.${BUTTON_CLASS}.dwell-fired{transform:translate(-50%,-50%) scale(1.5) !important;border-color:var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor))}
-.${BUTTON_CLASS}[data-id='deleteMessage'].${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeEmColor, var(--SmartThemeQuoteColor)) 55%, var(--SmartThemeBlurTintColor));border-color:var(--SmartThemeEmColor, var(--SmartThemeQuoteColor))}
+.${BUTTON_CLASS}{position:absolute;width:44px;height:44px;background:color-mix(in srgb, var(--SmartThemeBlurTintColor) 88%, transparent);backdrop-filter:blur(var(--SmartThemeBlurStrength, 8px));color:var(--SmartThemeBodyColor);border:1.5px solid color-mix(in srgb, var(--SmartThemeBodyColor) 15%, transparent);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:20px;pointer-events:auto;transition:transform .15s cubic-bezier(.25,.1,.25,1),background .15s,border-color .15s;transform:translate(-50%,-50%);box-shadow:0 4px 15px rgba(0,0,0,0.35)}
+.${BUTTON_CLASS}.${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 38%, var(--SmartThemeBlurTintColor));border-color:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent);color:var(--SmartThemeBodyColor)}
+.${BUTTON_CLASS}.dwell-fired{transform:translate(-50%,-50%) scale(1.5) !important;border-color:color-mix(in srgb, var(--SmartThemeQuoteColor, var(--SmartThemeHyperLinkColor, #4a69bd)) 55%, transparent)}
+.${BUTTON_CLASS}[data-id='deleteMessage'].${SELECTED_CLASS}{background:color-mix(in srgb, var(--SmartThemeEmColor, var(--SmartThemeQuoteColor, #4a69bd)) 38%, var(--SmartThemeBlurTintColor));border-color:color-mix(in srgb, var(--SmartThemeEmColor, var(--SmartThemeQuoteColor, #4a69bd)) 55%, transparent)}
 </style>`;
       p$(pDoc.head).append(styles);
     }
