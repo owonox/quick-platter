@@ -1,8 +1,8 @@
 {
   "display_name": "快捷拼盘",
   "name": "quick-platter",
-  "version": "1.6.3",
-  "author": "nox + gpt",
+  "version": "1.6.6",
+  "author": "nox + gpt + 阿澈",
   "description": "扩展版拼盘：预设条目分组（柏宝箱联动）、区间显示、长按径向菜单、美化双模式（背景调节/强力调暗+阅读字号）、收藏书签存图、编辑定位。",
   "js": "index.js",
   "loading_order": 50

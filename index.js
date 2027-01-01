@@ -3686,9 +3686,15 @@
       installed: false,
       chat: null,
       anchorMesid: null,
-      anchorDist: 0,       // 消息底部距 #chat 顶边（视口坐标）
+      anchorDist: 0,       // 目标点距 #chat 顶边（视口坐标）
+      anchorRatio: 0.5,    // 目标点在整条消息高度中的比例（近似段落位置）
       anchorScrollTop: 0,
       activeUntil: 0,
+      transitionUntil: 0,  // 退出后纠正窗口；编辑期间则全程钉死聊天区
+      phase: "idle",       // entering / editing / exiting
+      anchorBottomDist: null,
+      textareaAligned: false,
+      chatAligned: false,
       userIntentUntil: 0,
       bypass: false,
       origDesc: null,
@@ -3699,7 +3705,7 @@
         return !!w.document.querySelector("#curEditTextarea") || Date.now() < this.activeUntil;
       },
 
-      snapshot(el) {
+      snapshot(el, pointY = null) {
         const w = parentWin();
         const chat = w.document.querySelector(EXT.selectors.chat);
         if (!chat || !el) return;
@@ -3707,8 +3713,36 @@
         this.anchorMesid = el.getAttribute?.("mesid");
         const cr = chat.getBoundingClientRect();
         const er = el.getBoundingClientRect();
-        this.anchorDist = er.bottom - cr.top;
+        const ta = el.querySelector?.("#curEditTextarea");
+        this.anchorBottomDist = er.bottom - cr.top;
+        if (ta) {
+          this.phase = "exiting";
+          // 退出编辑：以编辑框当前可见区域 + 手指落点近似所在段落。
+          // 不用光标比例：没点过编辑框时光标常停在文末，会把人送到底部。
+          const tr = ta.getBoundingClientRect();
+          const y = pointY ?? (tr.top + tr.height / 2);
+          const within = tr.height > 0 ? Math.max(0, Math.min(1, (y - tr.top) / tr.height)) : 0.5;
+          if (ta.scrollHeight > ta.clientHeight) {
+            const visibleFraction = ta.clientHeight / ta.scrollHeight;
+            this.anchorRatio = Math.max(0, Math.min(1,
+              ta.scrollTop / ta.scrollHeight + within * visibleFraction));
+          } else {
+            this.anchorRatio = within;
+          }
+          this.anchorDist = y - cr.top;
+        } else {
+          this.phase = "entering";
+          // 进入编辑：以手指落点在消息中的高度比例近似所在段落
+          const y = pointY ?? (er.top + er.height / 2);
+          this.anchorRatio = er.height > 0
+            ? Math.max(0, Math.min(1, (y - er.top) / er.height)) : 0.5;
+          this.anchorDist = y - cr.top;
+        }
+        // 目标点别贴屏幕最上/最下，留一点上下文
+        this.anchorDist = Math.max(72, Math.min(Math.max(72, cr.height - 96), this.anchorDist));
         this.anchorScrollTop = chat.scrollTop;
+        this.textareaAligned = false;
+        this.chatAligned = false;
       },
 
       restore() {
@@ -3716,14 +3750,28 @@
         const chat = this.chat || w.document.querySelector(EXT.selectors.chat);
         if (!chat || !this.isActive()) return;
         if (Date.now() < this.userIntentUntil) return;
+        const editor = w.document.querySelector("#curEditTextarea");
+        if (!editor && Date.now() > this.transitionUntil) return;
         let target = this.anchorScrollTop;
-        if (this.anchorMesid !== null && this.anchorMesid !== undefined) {
-          const el = w.document.querySelector(`#chat .mes[mesid="${this.anchorMesid}"]`);
-          if (el) {
-            const cr = chat.getBoundingClientRect();
-            const er = el.getBoundingClientRect();
-            const contentBottom = chat.scrollTop + (er.bottom - cr.top);
-            target = contentBottom - this.anchorDist;
+        const el = this.anchorMesid !== null && this.anchorMesid !== undefined
+          ? w.document.querySelector(`#chat .mes[mesid="${this.anchorMesid}"]`) : null;
+        if (editor && this.phase === "editing" && this.chatAligned) {
+          target = this.anchorScrollTop; // 编辑期间钉死，只拦程序化滚动
+        } else if (el) {
+          const cr = chat.getBoundingClientRect();
+          const er = el.getBoundingClientRect();
+          if (!editor && this.phase === "exiting" && this.anchorBottomDist !== null
+              && this.anchorBottomDist >= 0 && this.anchorBottomDist <= cr.height) {
+            // 消息底部退出时在屏幕内：按柏宝箱式底部锚点对齐
+            target = chat.scrollTop + (er.bottom - cr.top) - this.anchorBottomDist;
+          } else {
+            const contentPoint = chat.scrollTop + (er.top - cr.top) + er.height * this.anchorRatio;
+            target = contentPoint - this.anchorDist;
+          }
+          const ta = el.querySelector?.("#curEditTextarea");
+          if (ta && !this.textareaAligned && ta.scrollHeight > ta.clientHeight) {
+            ta.scrollTop = this.anchorRatio * (ta.scrollHeight - ta.clientHeight);
+            this.textareaAligned = true;
           }
         }
         if (Math.abs(chat.scrollTop - target) > 2) {
@@ -3732,22 +3780,27 @@
             if (this.origDesc) this.origDesc.set.call(chat, target);
             else chat.scrollTop = target;
           } finally { this.bypass = false; }
-          this.anchorScrollTop = chat.scrollTop;
+        }
+        this.anchorScrollTop = chat.scrollTop;
+        if (editor && this.phase === "entering") {
+          this.phase = "editing";
+          this.chatAligned = true;
         }
       },
 
       scheduleRestore() {
         const w = parentWin();
         w.requestAnimationFrame?.(() => this.restore());
-        [0, 50, 160, 360, 800].forEach((ms) => {
+        [0, 50, 160, 360, 800, 1200, 2000, 3000].forEach((ms) => {
           const t = setTimeout(() => this.restore(), ms);
           this.timers.push(t);
         });
       },
 
-      arm(el, holdMs = 5000) {
-        this.snapshot(el);
+      arm(el, holdMs = 5000, pointY = null) {
+        this.snapshot(el, pointY);
         this.activeUntil = Date.now() + holdMs;
+        this.transitionUntil = Date.now() + 3200;
         this.scheduleRestore();
       },
 
@@ -3765,6 +3818,7 @@
           this.origDesc = desc;
           const setter = function (v) {
             if (!guard.bypass && guard.chat && this === guard.chat && guard.isActive()
+                && (guard.phase === "editing" || Date.now() <= guard.transitionUntil)
                 && Date.now() >= guard.userIntentUntil
                 && Math.abs(Number(v) - guard.anchorScrollTop) > 2) {
               return; // 吞掉偏离锚点的程序化写入
@@ -3802,8 +3856,10 @@
           const editBtn = e.target.closest?.(".mes_edit");
           const doneBtn = e.target.closest?.(".mes_edit_done, .mes_edit_cancel");
           const card = e.target.closest?.(".mes");
-          if (editBtn && card) guard.arm(card, 60000);
-          else if (doneBtn && card) { guard.arm(card, 5000); }
+          const alreadyArmed = card && guard.anchorMesid === card.getAttribute?.("mesid")
+            && Date.now() <= guard.transitionUntil;
+          if (!alreadyArmed && editBtn && card) guard.arm(card, 60000, e.clientY || null);
+          else if (!alreadyArmed && doneBtn && card) { guard.arm(card, 5000, e.clientY || null); }
         }, true);
 
         // 编辑框出现/消失维护会话
@@ -3811,8 +3867,8 @@
           let hadEditor = false;
           const mo = new w.MutationObserver(() => {
             const has = !!doc.querySelector("#curEditTextarea");
-            if (has && !hadEditor) { guard.activeUntil = Date.now() + 60000; guard.scheduleRestore(); }
-            if (!has && hadEditor) { guard.activeUntil = Date.now() + 5000; guard.scheduleRestore(); }
+            if (has && !hadEditor) { guard.activeUntil = Date.now() + 60000; guard.transitionUntil = Math.max(guard.transitionUntil, Date.now() + 3000); if (guard.phase === "idle") guard.phase = "entering"; guard.scheduleRestore(); }
+            if (!has && hadEditor) { guard.activeUntil = Date.now() + 5000; guard.transitionUntil = Math.max(guard.transitionUntil, Date.now() + 3000); if (guard.phase !== "exiting") guard.phase = "exiting"; guard.scheduleRestore(); }
             hadEditor = has;
           });
           const chat = doc.querySelector(EXT.selectors.chat);
@@ -3844,21 +3900,27 @@
             setTimeout(() => {
               // 意图期结束：锚点跟随用户当前位置
               const chat = doc.querySelector(EXT.selectors.chat);
-              if (chat && guard.anchorMesid !== null) {
-                const el = doc.querySelector(`#chat .mes[mesid="${guard.anchorMesid}"]`);
-                if (el) guard.snapshot(el);
+              if (chat && Date.now() >= guard.userIntentUntil) {
+                guard.anchorScrollTop = chat.scrollTop;
+                if (doc.querySelector("#curEditTextarea")) { guard.phase = "editing"; guard.chatAligned = true; }
               }
             }, 720);
           }
         }, true);
-        doc.addEventListener("wheel", () => { guard.userIntentUntil = Date.now() + 700; }, true);
+        doc.addEventListener("wheel", () => {
+          guard.userIntentUntil = Date.now() + 700;
+          setTimeout(() => {
+            const chat = doc.querySelector(EXT.selectors.chat);
+            if (chat && Date.now() >= guard.userIntentUntil) guard.anchorScrollTop = chat.scrollTop;
+          }, 720);
+        }, true);
         log("编辑定位守卫已安装");
       },
     };
 
     // 编辑进/出：先快照开守卫，再触发 ST 的编辑切换
-    function preserveScrollAround(el, action) {
-      editGuard.arm(el, 60000);
+    function preserveScrollAround(el, action, pointY = null) {
+      editGuard.arm(el, 60000, pointY);
       action();
       editGuard.scheduleRestore();
     }
@@ -3868,10 +3930,10 @@
       const card = longPressedCard;
       const $m = parent$()(card);
       const $e = $m.find(EXT.selectors.messageEditBtn);
-      if ($e.length && $e.is(":visible")) preserveScrollAround(card, () => $e.trigger("click"));
+      if ($e.length && $e.is(":visible")) preserveScrollAround(card, () => $e.trigger("click"), pressCoords.y);
       else {
         const $d = $m.find(EXT.selectors.messageDoneBtn);
-        if ($d.length) preserveScrollAround(card, () => $d.trigger("click"));
+        if ($d.length) preserveScrollAround(card, () => $d.trigger("click"), pressCoords.y);
         else toastr.error("操作失败");
       }
     }
@@ -3880,10 +3942,10 @@
       return $mes.find(EXT.selectors.messageDoneBtn).length > 0 && $mes.find(EXT.selectors.messageDoneBtn).is(":visible");
     }
 
-    function saveMessageEdit($mes) {
+    function saveMessageEdit($mes, pointY = null) {
       const $doneBtn = $mes.find(EXT.selectors.messageDoneBtn);
       if ($doneBtn.length && $doneBtn.is(":visible")) {
-        preserveScrollAround($mes[0], () => $doneBtn.trigger("click"));
+        preserveScrollAround($mes[0], () => $doneBtn.trigger("click"), pointY);
         toastr.success("已保存编辑");
         return true;
       }
@@ -3961,7 +4023,7 @@
         const deltaX = t.clientX - pressCoords.x;
         const deltaY = Math.abs(t.clientY - pressCoords.y);
         if (deltaX > SWIPE_THRESHOLD && deltaY < 50) {
-          saveMessageEdit(parent$()(editingMesElement));
+          saveMessageEdit(parent$()(editingMesElement), t.clientY);
           isEditingMode = false;
           editingMesElement = null;
           isPossiblyLongPress = false;
