@@ -1,5 +1,32 @@
+## v1.6.15
+- 存图改 snapdom 本地懒加载（同目录 snapdom.js，点击存图才加载，不拖启动）：embedFonts 内联酒馆字体、iframe 实况串行抓取、JPEG 1.5x；失败回退旧 foreignObject 渲染。
+
+## v1.6.14
+- 书签列表每页 30 条改 5 条，打开时现渲染负担约降到六分之一；渲染缓存上限 60 降到 20。
+
+## v1.6.13
+- 书签不再存 HTML 快照（内联后常超上限被丢弃导致内容不全）：收藏只存楼层号等轻量信息，列表与存图时拿原文现渲染（内存缓存），该楼不在界面时用自建消息壳渲染。
+
+## v1.6.12
+- 重渲染时楼层号传 null 跳过正则深度检查；完整 HTML 文档代码块抽 head 样式与 body 内容展开，不再只剩一半。
+
+## v1.6.11
+- 修书签列表/存图仍露思维链与代码、内容减半：离屏克隆改挂进 #chat 内量主题样式；HTML 可视化代码块展开成画面再存；折叠 details 只留标题；含 HTML 代码块的旧快照自动重抓。
+
+## v1.6.10
+- 修复 v1.6.9 存图空白：离屏容器用了 visibility:hidden，子元素计算样式继承隐藏后被清理逻辑整棵删掉；改用 opacity:0 离屏。
+
+## v1.6.9
+- 书签存图防思维链/原始代码露出：导出优先收藏时干净快照（带原文哈希，编辑后自动过期）；快照缺失、过期或老书签时，正文按最新楼深度经酒馆 messageFormatting 重渲染，让只对最近几楼生效的显示正则重新生效；收藏已超深度的旧楼时同样先洗干净再存。
+
+## v1.6.8
+- 修复 v1.6.7 打包时误删一大段代码导致轮盘不出现的问题：以 v1.6.6 为基线重新落地轮盘美化，改动只落在轮盘样式与中心标签。
+
+## v1.6.7
+- 轮盘美化：配色仍全部读取酒馆主题变量，只调整混色比例。按钮底色更实、边框更细、图标略收敛，选中时强调色晕染加外扩光环（手指遮挡时光环仍可见）；删除按钮日常带淡危险色边、选中转危险色。轮盘中心加轨道环与中心点，滑到按钮时中心浮现中文标签胶囊（区间/美化/回顶/删除/编辑/预设/回底/收藏），删除标签转危险色。出现时以手指为中心绽开、消失时收拢，背景加极淡径向底托。无新增常驻监听/定时器，动画只用 transform/opacity。
+
 ## v1.6.6
-- 编辑守卫改柏宝箱式全程钉死：进入编辑先按长按落点比例对齐段落附近，随后整个编辑期间拦截程序化 scrollTop 写入并在键盘/resize 时恢复锚点；用户手动滑动让行 700ms 并把新位置更新为锚点，聊天界面仍可滑。退出时若消息底部在屏幕内按底部锚点对齐，否则按编辑框可见区域比例对齐，纠正窗口约 3 秒。
+- 编辑守卫改全程钉死：进入编辑先按长按落点比例对齐段落附近，随后整个编辑期间拦截程序化 scrollTop 写入并在键盘/resize 时恢复锚点；用户手动滑动让行 700ms 并把新位置更新为锚点，聊天界面仍可滑。退出时若消息底部在屏幕内按底部锚点对齐，否则按编辑框可见区域比例对齐，纠正窗口约 3 秒。
 
 ## v1.6.5
 - 修退出编辑直达底部：退出锚点不再用光标字符比例（没点编辑框时光标常在文末），改用编辑框当前可见区域加手指落点估算段落比例；进/出编辑纠正窗口延长到约 3 秒，覆盖保存后酒馆延迟滚到底部的动作。
@@ -42,7 +69,7 @@
 - 两个滑动条修复：v1.3.8 列表同时有注入的 webkit 原生滚动条和自绘 track/thumb，展开时右边出现两个。现隐藏列表原生滚动条（scrollbar-width:none + ::-webkit-scrollbar{display:none}），只保留自绘滑动条一个（可拖、点 track 跳转）；条目内滚动区用 4px 细滚动条与列表区分。滚动条样式元素已存在时也更新内容，旧版注入样式不残留。
 
 ## v1.3.8
-- 书签列表滑动+右侧滑动条：滚动结构照抄真机正常的预设面板（.pt-quick-menu-content：overflow-y:auto;flex:1 1 auto;min-height:0，面板只 max-height:80vh 不给确定高度），撤掉 v1.3.7 手动 touch 滚动兜底（其 preventDefault 会锁死原生滚动）。右侧加可见滑动条：注入 ::-webkit-scrollbar 样式，并自绘 track/thumb 随滚动同步（安卓 Chrome 原生滚动条平时不可见），thumb 可拖动、点 track 可跳转，内容不溢出时自动隐藏。
+- 书签列表滑动+右侧滑动条：滚动结构沿用真机正常的预设面板（.pt-quick-menu-content：overflow-y:auto;flex:1 1 auto;min-height:0，面板只 max-height:80vh 不给确定高度），撤掉 v1.3.7 手动 touch 滚动兜底（其 preventDefault 会锁死原生滚动）。右侧加可见滑动条：注入 ::-webkit-scrollbar 样式，并自绘 track/thumb 随滚动同步（安卓 Chrome 原生滚动条平时不可见），thumb 可拖动、点 track 可跳转，内容不溢出时自动隐藏。
 - 点击书签条目改为展开/收起完整消息（取消 220px 限高渐隐看全文，纯文本老书签同样展开全文），不再点击跳转楼层；跳转只保留「跳转」按钮。
 
 ## v1.3.7
@@ -56,7 +83,7 @@
 - 只生成一张图：取消 2400px 分段多图，长消息生成单张长图（2 倍清晰度），超 canvas 上限（单边 16000/面积 64M）时等比缩小保单张。
 
 ## v1.3.5
-- 书签面板照抄真机正常的预设面板/区间面板显示方案（用户建议）：jQuery 建 overlay append 到 body，overlay fixed 全屏（width:100%;height:100vh）flex 居中、z-index 10001，panel 是 overlay 内的静态子元素靠 flex 居中（不再 fixed 贴底/像素定位），底色 color-mix(in srgb, var(--SmartThemeBlurTintColor) 92%, transparent) + backdrop-filter blur(16px)，宽 560px/max-width 92vw、max-height 82vh。真机 v1.3.4 overlay 遮罩可见但 fixed panel 不显示，疑似 fixed 参照异常包含块落在可视区外。像素硬钉保留为兜底：rAF 复核 panel rect 不在视口内时，panel 移到 documentElement 独立节点、显式像素 left/top/width 按 visualViewport 贴底并按 rect 偏差反向修正、不透明底色、z-index 100000；诊断仅兜底后仍异常时弹（含 panel rect top/bottom 与 innerHeight）。关闭时 overlay 与 panel 一起移除。
+- 书签面板沿用真机正常的预设面板/区间面板显示方案（用户建议）：jQuery 建 overlay append 到 body，overlay fixed 全屏（width:100%;height:100vh）flex 居中、z-index 10001，panel 是 overlay 内的静态子元素靠 flex 居中（不再 fixed 贴底/像素定位），底色 color-mix(in srgb, var(--SmartThemeBlurTintColor) 92%, transparent) + backdrop-filter blur(16px)，宽 560px/max-width 92vw、max-height 82vh。真机 v1.3.4 overlay 遮罩可见但 fixed panel 不显示，疑似 fixed 参照异常包含块落在可视区外。像素硬钉保留为兜底：rAF 复核 panel rect 不在视口内时，panel 移到 documentElement 独立节点、显式像素 left/top/width 按 visualViewport 贴底并按 rect 偏差反向修正、不透明底色、z-index 100000；诊断仅兜底后仍异常时弹（含 panel rect top/bottom 与 innerHeight）。关闭时 overlay 与 panel 一起移除。
 
 ## v1.3.4
 - 真机诊断 overlay=375x0 panel=375x355：面板内容存在，但 overlay 高度塌陷，fixed+inset/百分比在该 ST 环境没撑开（疑似祖先 transform/filter 包含块或 body 高度异常）。现 overlay 显式 width:100vw;height:100dvh（fallback 100vh），挂载后校验高度仍为 0 则改挂 documentElement 并动态赋 innerWidth/innerHeight 像素尺寸；panel 改 position:fixed;left:0;right:0;bottom:0 独立贴底定位，不依赖 overlay flex 对齐。移除「正在打开书签…」诊断 toast，尺寸诊断只在修复后仍异常时弹。
